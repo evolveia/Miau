@@ -1,6 +1,8 @@
 import { Type } from '@google/genai';
 import {
+  type AffectiveMemoryPromptInput,
   MINOR_REFUSAL_TEXT,
+  buildAffectiveMemoryInstruction,
   buildMinorSafetyInstruction,
   getAIClient,
   getMinorStrictSafetySettings,
@@ -43,6 +45,7 @@ function buildMiauSystemInstruction(context?: {
   equipped?: { hat?: string; accessory?: string; background?: string };
   temporalContext?: ChatTemporalInput;
   userContext?: ChatUserInput;
+  affectiveMemory?: AffectiveMemoryPromptInput;
   strictFilter?: boolean;
 }): string {
   const name = context?.petName || 'Miau';
@@ -83,6 +86,15 @@ function buildMiauSystemInstruction(context?: {
         `Tutor(a): ${parts.join(', ')}. Adapte o tom com carinho para essa idade/fase (ex.: perguntar como estão os estudos em dia de aula, ou desejar bom descanso/lazer no fim de semana).`
       );
     }
+  }
+
+  const memoryLine = buildAffectiveMemoryInstruction(
+    context?.affectiveMemory,
+    u?.age,
+    context?.strictFilter
+  );
+  if (memoryLine) {
+    lines.push(memoryLine);
   }
 
   const minorRule = buildMinorSafetyInstruction(u?.age, context?.strictFilter);
@@ -131,6 +143,10 @@ export default async function handler(
       body.userContext && typeof body.userContext === 'object'
         ? (body.userContext as ChatUserInput)
         : undefined;
+    const affectiveMemory =
+      body.affectiveMemory && typeof body.affectiveMemory === 'object'
+        ? (body.affectiveMemory as AffectiveMemoryPromptInput)
+        : undefined;
     const strictFilter = Boolean(body.strictFilter);
 
     if (!message || typeof message !== 'string') {
@@ -172,6 +188,7 @@ export default async function handler(
               equipped,
               temporalContext,
               userContext,
+              affectiveMemory,
               strictFilter,
             }),
             ...(isMinor ? { safetySettings: getMinorStrictSafetySettings() } : {}),

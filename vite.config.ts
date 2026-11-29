@@ -51,11 +51,37 @@ export default defineConfig({
       },
       workbox: {
         importScripts: ['/miau-push-sw.js'],
-        maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
-        globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+        maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
+        globPatterns: [
+          'index.html',
+          'manifest.webmanifest',
+          'icon.svg',
+          'favicon.ico',
+          'apple-touch-icon.png',
+          'pwa-*.png',
+          'og-miau.jpg',
+          'assets/index-*.{js,css}',
+          'assets/vendor-firebase-*.js',
+          'assets/rolldown-runtime-*.js',
+          'assets/preload-helper-*.js',
+        ],
         navigateFallback: 'index.html',
         navigateFallbackDenylist: [/^\/api\//, /^\/live/],
         runtimeCaching: [
+          {
+            urlPattern: /\/assets\/.*\.(?:js|css|wasm)$/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'miau-lazy-chunks-cache',
+              expiration: {
+                maxEntries: 80,
+                maxAgeSeconds: 60 * 60 * 24 * 30,
+              },
+              cacheableResponse: {
+                statuses: [0, 200],
+              },
+            },
+          },
           {
             urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
             handler: 'CacheFirst',
@@ -92,6 +118,22 @@ export default defineConfig({
       },
     }),
   ],
+  build: {
+    chunkSizeWarningLimit: 900,
+    rolldownOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/firebase') || id.includes('node_modules/@firebase')) {
+            return 'vendor-firebase';
+          }
+          if (id.includes('/src/modules/')) {
+            return 'miau-education';
+          }
+          return undefined;
+        },
+      },
+    },
+  },
   server: {
     host: '0.0.0.0',
     port: 3000,

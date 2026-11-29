@@ -3,6 +3,12 @@ import { hapticService } from '../services/hapticService';
 import { soundService } from '../services/soundService';
 import type { EquippedItems, MiauMood } from '../types';
 import { renderMiauSvg } from './MiauIllustration';
+import {
+  drawPostcardFrameOnCanvas,
+  getPostcardFrameById,
+  POSTCARD_FRAMES,
+  type PostcardFrameId,
+} from './arPostcardFrames';
 
 export interface MiauARCameraOptions {
   petName: string;
@@ -34,7 +40,8 @@ export class MiauARCamera {
   private mood: MiauMood;
   private showSpeechBubble = true;
   private speechText = 'Miau! Estou no mundo real!';
-  private arTab: 'none' | 'hat' | 'accessory' | 'mood' = 'none';
+  private postcardFrame: PostcardFrameId = 'classic_lilac';
+  private arTab: 'none' | 'hat' | 'accessory' | 'mood' | 'frame' = 'none';
 
   // Placement & size relative to preview stage (0..1 normalized center + scale)
   private normX = 0.5;
@@ -285,17 +292,15 @@ export class MiauARCamera {
         ctx.restore();
       }
 
-      // Subtle Miau AR Watermark
-      ctx.save();
-      ctx.fillStyle = 'rgba(45, 27, 78, 0.72)';
-      ctx.beginPath();
-      ctx.roundRect(24, outH - 72, 230, 46, 23);
-      ctx.fill();
-      ctx.fillStyle = '#ffffff';
-      ctx.font = 'bold 22px Nunito, sans-serif';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('🐾 Miau • Modo AR', 44, outH - 49);
-      ctx.restore();
+      // Composite selected Postcard Frame (or subtle AR badge when 'none')
+      drawPostcardFrameOnCanvas(
+        ctx,
+        outW,
+        outH,
+        this.postcardFrame,
+        this.options.petName,
+        new Date()
+      );
     } finally {
       URL.revokeObjectURL(svgUrl);
     }
@@ -346,6 +351,25 @@ export class MiauARCamera {
 
   private renderCustomizationDrawer(): string {
     if (this.arTab === 'none') return '';
+
+    if (this.arTab === 'frame') {
+      return `
+        <div class="bg-white/95 backdrop-blur-md rounded-2xl p-2.5 flex items-center gap-2 overflow-x-auto miau-scroll shadow-lg">
+          ${POSTCARD_FRAMES.map(
+            (frame) => `
+              <button data-ar-frame="${frame.id}" class="shrink-0 px-3 py-1.5 rounded-xl text-xs font-extrabold border-2 flex items-center gap-1.5 ${
+                this.postcardFrame === frame.id
+                  ? 'bg-[#6e45a5] text-white border-[#6e45a5]'
+                  : 'bg-purple-50 text-[#3b1f6e] border-purple-100'
+              }">
+                <span>${frame.emoji}</span>
+                <span>${frame.label}</span>
+              </button>
+            `
+          ).join('')}
+        </div>
+      `;
+    }
 
     if (this.arTab === 'mood') {
       return `
@@ -403,24 +427,58 @@ export class MiauARCamera {
     `;
   }
 
+  private renderLivePostcardOverlay(): string {
+    if (this.postcardFrame === 'none') return '';
+    const frame = getPostcardFrameById(this.postcardFrame);
+    const [s1, s2, s3, s4] = frame.stickers;
+    return `
+      <div class="pointer-events-none absolute inset-0 z-20 p-3 flex flex-col justify-between">
+        <div
+          class="flex-1 rounded-3xl relative overflow-hidden shadow-[inset_0_0_0_4px_rgba(255,255,255,0.65)]"
+          style="border: 5px solid ${frame.accentHex}; box-shadow: 0 0 0 12px ${frame.borderHex};"
+        >
+          <span class="absolute top-2.5 left-3 text-2xl drop-shadow">${s1}</span>
+          <span class="absolute top-2.5 right-3 text-2xl drop-shadow">${s2}</span>
+          <span class="absolute bottom-14 left-3 text-2xl drop-shadow">${s3}</span>
+          <span class="absolute bottom-14 right-3 text-2xl drop-shadow">${s4}</span>
+          <div
+            class="absolute bottom-2.5 left-3 right-3 rounded-2xl px-3 py-1.5 flex items-center justify-between gap-2 shadow-md"
+            style="background:${frame.bannerBg}; border: 2px solid ${frame.accentHex}; color:${frame.textColor};"
+          >
+            <div class="min-w-0">
+              <div class="text-[11px] font-extrabold truncate">${frame.emoji} Cartão Postal • ${this.options.petName}</div>
+              <div class="text-[10px] font-bold opacity-85 truncate">${frame.subtitle}</div>
+            </div>
+            <span class="text-lg shrink-0">${frame.emoji}</span>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   private render(): void {
     if (this.capturedDataUrl) {
+      const activeFrame = getPostcardFrameById(this.postcardFrame);
+      const previewTitle =
+        activeFrame.id === 'none'
+          ? `📸 Foto com ${this.options.petName} em AR`
+          : `${activeFrame.emoji} Cartão Postal com ${this.options.petName}`;
       this.overlay.innerHTML = `
         <div class="w-full h-full flex flex-col bg-gradient-to-b from-[#2b1749] to-[#140a24] text-white p-4">
           <div class="flex items-center justify-between pb-3">
-            <h2 class="font-display text-xl font-bold">📸 Foto do Miau em AR</h2>
+            <h2 class="font-display text-lg sm:text-xl font-bold">${previewTitle}</h2>
             <button id="ar-retake" class="px-3.5 py-1.5 rounded-full bg-white/15 text-xs font-bold hover:bg-white/25">✕ Fechar</button>
           </div>
           <div class="flex-1 min-h-0 flex items-center justify-center p-2">
-            <img src="${this.capturedDataUrl}" alt="Foto em Realidade Aumentada" class="max-h-full max-w-full rounded-3xl border-4 border-white/85 shadow-2xl object-contain" />
+            <img src="${this.capturedDataUrl}" alt="Cartão Postal em Realidade Aumentada" class="max-h-full max-w-full rounded-3xl border-4 border-white/85 shadow-2xl object-contain" />
           </div>
           <div class="pt-4 pb-2 flex flex-col gap-2.5 max-w-md w-full mx-auto">
             <div class="grid grid-cols-2 gap-2.5">
-              <button id="ar-share-photo" class="py-3 rounded-2xl bg-gradient-to-r from-emerald-400 to-teal-500 text-white font-display font-bold shadow-lg flex items-center justify-center gap-2 hover:brightness-110 active:scale-95 transition">
-                📤 Compartilhar
+              <button id="ar-save-photo" class="py-3 rounded-2xl bg-gradient-to-r from-violet-500 to-purple-700 text-white font-display font-bold shadow-lg flex items-center justify-center gap-1.5 text-sm hover:brightness-110 active:scale-95 transition">
+                💾 Salvar na Galeria
               </button>
-              <button id="ar-save-photo" class="py-3 rounded-2xl bg-gradient-to-r from-violet-500 to-purple-700 text-white font-display font-bold shadow-lg flex items-center justify-center gap-2 hover:brightness-110 active:scale-95 transition">
-                💾 Salvar Foto
+              <button id="ar-share-photo" class="py-3 rounded-2xl bg-gradient-to-r from-emerald-400 to-teal-500 text-white font-display font-bold shadow-lg flex items-center justify-center gap-1.5 text-sm hover:brightness-110 active:scale-95 transition">
+                📤 Compartilhar
               </button>
             </div>
             <button id="ar-new-photo" class="w-full py-2.5 rounded-2xl bg-white/15 text-white text-sm font-bold hover:bg-white/25">
@@ -500,16 +558,18 @@ export class MiauARCamera {
             </div>
           </div>
 
-          <div class="pointer-events-none absolute top-2 left-1/2 -translate-x-1/2 z-20 px-3 py-1 rounded-full bg-black/45 text-white/90 text-[11px] font-semibold whitespace-nowrap">
+          ${this.renderLivePostcardOverlay()}
+
+          <div class="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-20 px-3 py-1 rounded-full bg-black/50 text-white/95 text-[11px] font-semibold whitespace-nowrap">
             Arraste o Miau para posicionar • Toque para fazer carinho
           </div>
 
           <div id="ar-flash" class="pointer-events-none absolute inset-0 z-40 bg-white opacity-0 transition-opacity duration-150"></div>
-          <div id="ar-toast" class="pointer-events-none ${this.toastText ? 'opacity-100' : 'opacity-0'} transition-opacity absolute top-10 left-1/2 -translate-x-1/2 z-30 bg-black/80 text-white text-xs font-bold px-4 py-2 rounded-full shadow-lg whitespace-nowrap">${this.toastText}</div>
+          <div id="ar-toast" class="pointer-events-none ${this.toastText ? 'opacity-100' : 'opacity-0'} transition-opacity absolute top-12 left-1/2 -translate-x-1/2 z-30 bg-black/80 text-white text-xs font-bold px-4 py-2 rounded-full shadow-lg whitespace-nowrap">${this.toastText}</div>
         </main>
 
         <!-- Bottom AR Controls & Personalization -->
-        <footer class="relative z-30 bg-gradient-to-t from-black/85 via-black/65 to-transparent px-3.5 pt-2 pb-4 flex flex-col gap-2.5">
+        <footer class="relative z-30 bg-gradient-to-t from-black/90 via-black/70 to-transparent px-3.5 pt-2 pb-4 flex flex-col gap-2.5">
           ${this.renderCustomizationDrawer()}
 
           <!-- Size Slider + Flip -->
@@ -519,20 +579,22 @@ export class MiauARCamera {
             <button id="ar-flip-pet" class="px-2.5 py-1 rounded-xl bg-white/20 text-[11px] font-extrabold hover:bg-white/30 shrink-0">↔️ Virar</button>
           </div>
 
-          <!-- Action Bar: Customize Tabs + Shutter Button -->
-          <div class="flex items-center justify-between gap-2">
-            <div class="flex items-center gap-1.5">
-              <button data-artab="hat" class="px-3 py-2 rounded-2xl text-xs font-extrabold ${this.arTab === 'hat' ? 'bg-purple-500 text-white' : 'bg-white/20 text-white'}">🎩 Chapéu</button>
-              <button data-artab="accessory" class="px-3 py-2 rounded-2xl text-xs font-extrabold ${this.arTab === 'accessory' ? 'bg-purple-500 text-white' : 'bg-white/20 text-white'}">🎀 Visual</button>
-              <button data-artab="mood" class="px-3 py-2 rounded-2xl text-xs font-extrabold ${this.arTab === 'mood' ? 'bg-purple-500 text-white' : 'bg-white/20 text-white'}">😻 Humor</button>
+          <!-- Action Bar: Customize Tabs + Explicit Shutter CTA -->
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div class="flex items-center gap-1.5 overflow-x-auto miau-scroll">
+              <button data-artab="hat" class="shrink-0 px-2.5 py-2 rounded-2xl text-xs font-extrabold ${this.arTab === 'hat' ? 'bg-purple-500 text-white' : 'bg-white/20 text-white'}">🎩 Chapéu</button>
+              <button data-artab="accessory" class="shrink-0 px-2.5 py-2 rounded-2xl text-xs font-extrabold ${this.arTab === 'accessory' ? 'bg-purple-500 text-white' : 'bg-white/20 text-white'}">🎀 Visual</button>
+              <button data-artab="mood" class="shrink-0 px-2.5 py-2 rounded-2xl text-xs font-extrabold ${this.arTab === 'mood' ? 'bg-purple-500 text-white' : 'bg-white/20 text-white'}">😻 Humor</button>
+              <button data-artab="frame" class="shrink-0 px-2.5 py-2 rounded-2xl text-xs font-extrabold ${this.arTab === 'frame' ? 'bg-purple-500 text-white' : 'bg-white/20 text-white'}">🖼️ Moldura</button>
             </div>
             <button
               id="ar-capture-btn"
-              class="w-16 h-16 rounded-full bg-white border-4 border-purple-300 shadow-[0_0_25px_rgba(168,85,247,0.6)] flex items-center justify-center text-2xl active:scale-90 transition shrink-0"
-              aria-label="Tirar Foto"
-              title="Tirar Foto"
+              class="px-4 py-2.5 rounded-full bg-white text-[#3b1f6e] border-4 border-purple-300 shadow-[0_0_25px_rgba(168,85,247,0.6)] flex items-center justify-center gap-1.5 text-xs font-display font-extrabold active:scale-95 transition shrink-0"
+              aria-label="Tirar Foto com o Pet"
+              title="Tirar Foto com o Pet"
             >
-              📸
+              <span>📸</span>
+              <span>Tirar Foto com o Pet</span>
             </button>
           </div>
         </footer>
@@ -635,8 +697,20 @@ export class MiauARCamera {
         const tab = btn.getAttribute('data-artab') as
           | 'hat'
           | 'accessory'
-          | 'mood';
+          | 'mood'
+          | 'frame';
         this.arTab = this.arTab === tab ? 'none' : tab;
+        this.render();
+      });
+    });
+
+    this.overlay.querySelectorAll('[data-ar-frame]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const frameId = btn.getAttribute('data-ar-frame') as PostcardFrameId;
+        if (!frameId) return;
+        this.postcardFrame = frameId;
+        soundService.playBubble();
+        hapticService.tap();
         this.render();
       });
     });

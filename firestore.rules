@@ -323,6 +323,35 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAffectiveMemory(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'favoriteTopics', 'recentMilestones', 'playTimePreference',
+          'activityCounts', 'preferredRoom', 'lastConversationSummary',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'favoriteTopics', 'recentMilestones', 'playTimePreference',
+          'activityCounts', 'preferredRoom', 'lastConversationSummary',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() <= 128 && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.favoriteTopics is list && data.favoriteTopics.size() <= 8
+        && (data.favoriteTopics.size() == 0 || (data.favoriteTopics[0] is string && data.favoriteTopics[0].size() <= 48))
+        && data.recentMilestones is list && data.recentMilestones.size() <= 10
+        && (data.recentMilestones.size() == 0 || (data.recentMilestones[0] is string && data.recentMilestones[0].size() <= 90))
+        && data.playTimePreference is string && data.playTimePreference in ['morning', 'afternoon', 'night', 'any']
+        && data.activityCounts is map
+        && data.activityCounts.keys().hasAll(['morning', 'afternoon', 'night'])
+        && data.activityCounts.keys().hasOnly(['morning', 'afternoon', 'night'])
+        && data.activityCounts.morning is int && data.activityCounts.morning >= 0 && data.activityCounts.morning <= 100000
+        && data.activityCounts.afternoon is int && data.activityCounts.afternoon >= 0 && data.activityCounts.afternoon <= 100000
+        && data.activityCounts.night is int && data.activityCounts.night >= 0 && data.activityCounts.night <= 100000
+        && data.preferredRoom is string && data.preferredRoom in ['living', 'kitchen', 'bathroom', 'bedroom', 'playroom']
+        && data.lastConversationSummary is string && data.lastConversationSummary.size() <= 180
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidUserUpdateKeys() {
       return incoming().diff(existing()).affectedKeys().hasOnly([
         'petName', 'coins', 'level', 'xp',
@@ -388,7 +417,7 @@ service cloud.firestore {
       match /private/{docId} {
         allow get: if isValidId(userId)
           && isValidId(docId)
-          && (docId == 'info' || docId == 'profile' || docId == 'parental')
+          && (docId == 'info' || docId == 'profile' || docId == 'parental' || docId == 'memory')
           && isOwner(userId);
         allow list: if false;
         allow create: if isValidId(userId)
@@ -400,6 +429,7 @@ service cloud.firestore {
             (docId == 'info' && isValidPrivateInfo(incoming(), userId))
             || (docId == 'profile' && isValidUserHumanProfile(incoming(), userId))
             || (docId == 'parental' && isValidParentalConfig(incoming(), userId))
+            || (docId == 'memory' && isValidAffectiveMemory(incoming(), userId))
           );
         allow update: if isValidId(userId)
           && isValidId(docId)
@@ -428,10 +458,19 @@ service cloud.firestore {
                 'screenLockBypassUntilMs', 'updatedAt'
               ])
             )
+            || (
+              docId == 'memory'
+              && isValidAffectiveMemory(incoming(), userId)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'favoriteTopics', 'recentMilestones', 'playTimePreference',
+                'activityCounts', 'preferredRoom', 'lastConversationSummary',
+                'updatedAt'
+              ])
+            )
           );
         allow delete: if isValidId(userId)
           && isValidId(docId)
-          && (docId == 'info' || docId == 'profile' || docId == 'parental')
+          && (docId == 'info' || docId == 'profile' || docId == 'parental' || docId == 'memory')
           && isOwner(userId);
       }
 

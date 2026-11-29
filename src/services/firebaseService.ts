@@ -35,6 +35,7 @@ import {
   getTodayDateKey,
 } from '../constants';
 import type {
+  AffectiveMemoryProfile,
   ChatMessage,
   DailyRoutineState,
   GameId,
@@ -46,6 +47,7 @@ import type {
   UserPetProfile,
 } from '../types';
 import { sanitizeImageDataUrl } from '../utils/html';
+import { normalizeAffectiveMemory } from './affectiveMemoryService';
 import {
   normalizeParentalControlConfig,
   type ParentalControlConfig,
@@ -121,7 +123,11 @@ async function testConnection(): Promise<void> {
     }
   }
 }
-void testConnection();
+if (typeof window !== 'undefined') {
+  window.setTimeout(() => {
+    void testConnection();
+  }, 1800);
+}
 
 export function subscribeAuth(callback: (user: User | null) => void): () => void {
   return onAuthStateChanged(auth, callback);
@@ -1247,6 +1253,80 @@ export async function saveParentalControlCloud(
         dailyLessonsByDate: norm.dailyLessonsByDate,
         screenLockBypassDateKey: norm.screenLockBypassDateKey,
         screenLockBypassUntilMs: norm.screenLockBypassUntilMs,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+  }
+
+  return {
+    ...norm,
+    updatedAtMs: Date.now(),
+  };
+}
+
+export async function loadAffectiveMemoryCloud(
+  uid: string
+): Promise<AffectiveMemoryProfile | null> {
+  const path = `users/${uid}/private/memory`;
+  const ref = doc(db, 'users', uid, 'private', 'memory');
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return null;
+    const d = snap.data() as Record<string, unknown>;
+    return normalizeAffectiveMemory(uid, {
+      ...(d as Partial<AffectiveMemoryProfile>),
+      updatedAtMs:
+        (d.updatedAt as { toMillis?: () => number } | undefined)?.toMillis?.() ??
+        Date.now(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function saveAffectiveMemoryCloud(
+  uid: string,
+  memory: AffectiveMemoryProfile
+): Promise<AffectiveMemoryProfile> {
+  const path = `users/${uid}/private/memory`;
+  const ref = doc(db, 'users', uid, 'private', 'memory');
+  const norm = normalizeAffectiveMemory(uid, memory);
+
+  let exists = false;
+  try {
+    const snap = await getDoc(ref);
+    exists = snap.exists();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+
+  if (!exists) {
+    try {
+      await setDoc(ref, {
+        ownerId: uid,
+        favoriteTopics: norm.favoriteTopics,
+        recentMilestones: norm.recentMilestones,
+        playTimePreference: norm.playTimePreference,
+        activityCounts: norm.activityCounts,
+        preferredRoom: norm.preferredRoom,
+        lastConversationSummary: norm.lastConversationSummary,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  } else {
+    try {
+      await updateDoc(ref, {
+        favoriteTopics: norm.favoriteTopics,
+        recentMilestones: norm.recentMilestones,
+        playTimePreference: norm.playTimePreference,
+        activityCounts: norm.activityCounts,
+        preferredRoom: norm.preferredRoom,
+        lastConversationSummary: norm.lastConversationSummary,
         updatedAt: serverTimestamp(),
       });
     } catch (error) {

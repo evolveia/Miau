@@ -484,3 +484,21 @@ export function unlockScreenLimitTemporarily(
     screenLockBypassUntilMs: 0,
   });
 }
+
+export interface ParentalDashboardState {
+  mode: 'gate' | 'dashboard';
+  challenge: AdultMathChallenge;
+  pinError: string;
+  pinFeedback: string;
+  gateNotice: string;
+}
+
+export function createInitialParentalDashboardState(): ParentalDashboardState {
+  return {
+    mode: 'gate',
+    challenge: generateAdultMathChallenge(),
+    pinError: '',
+    pinFeedback: '',
+    gateNotice: '',
+  };
+}

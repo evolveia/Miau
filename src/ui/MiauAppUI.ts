@@ -16,6 +16,7 @@ import {
   getTodayDateKey,
 } from '../constants';
 import {
+  loadAffectiveMemoryCloud,
   loadMessages,
   loadOrCreatePetProfile,
   loadParentalControlCloud,
@@ -23,6 +24,7 @@ import {
   logoutUser,
   registerWithEmail,
   resetPassword,
+  saveAffectiveMemoryCloud,
   saveMessage,
   saveParentalControlCloud,
   saveSettings,
@@ -33,6 +35,18 @@ import {
   subscribeAuth,
   upsertRankingEntry,
 } from '../services/firebaseService';
+import {
+  buildAffectiveMemoryContext,
+  createEmptyAffectiveMemory,
+  formatAffectiveMemorySummary,
+  loadAffectiveMemoryLocal,
+  mergeAffectiveMemories,
+  recordMemoryActivityTime,
+  recordMemoryChatMessage,
+  recordMemoryMilestone,
+  saveAffectiveMemoryLocal,
+} from '../services/affectiveMemoryService';
+import { EDUCATION_MODULES_BY_SCHOOLING } from '../data/educationModules';
 import {
   GeminiApiError,
   askMiau,
@@ -77,6 +91,7 @@ import type {
   AchievementDef,
   ActiveLearnTrack,
   ActiveModal,
+  AffectiveMemoryProfile,
   AppScreen,
   ChatMessage,
   EquippedItems,
@@ -104,31 +119,16 @@ import {
   mountInteractiveBall,
   type InteractiveBallController,
 } from './InteractiveBall';
-import { MiauARCamera } from './MiauARCamera';
+import type { MiauARCamera } from './MiauARCamera';
 import { renderMiauSvg } from './MiauIllustration';
-import {
-  mountEscapeRunGame,
-  mountFishCatchGame,
-  mountGalaxyRatGame,
-  mountMemoryGame,
-  mountMilkMazeGame,
-  mountPacMiauGame,
-  type MiniGameResult,
-} from './MiniGames';
+import type { MiniGameResult } from './MiniGames';
 import {
   claimBallCoins,
   claimMinigameCoins,
   claimPetCoins,
 } from '../services/coinEconomyService';
 import {
-  buildEducationProgressReport,
-  getStrongestAndWeakestModules,
-} from '../services/progressReportService';
-import {
-  buildSmartReviewSession,
-  markSmartReviewCompleted,
-} from '../services/smartReviewService';
-import {
+  createInitialParentalDashboardState,
   clearParentalPin,
   generateAdultMathChallenge,
   getScreenLimitStatus,
@@ -142,6 +142,7 @@ import {
   unlockScreenLimitTemporarily,
   verifyParentalPin,
   type ParentalControlConfig,
+  type ParentalDashboardState,
 } from '../services/parentalControlService';
 import { renderRoomScenerySvg } from './RoomScenery';
 import {
@@ -176,21 +177,10 @@ import {
   renderSupportModalHtml,
 } from './modals/CommunicationModals';
 import {
-  renderLearnModalHtml,
-  bindLearnModalEvents,
-} from './modals/LearnModal';
-import {
-  hydrateUserCloudProgress,
-  initCloudProgressSyncListeners,
-} from '../services/cloudProgressService';
-import {
   patchSpeechBubbleDom,
   patchStatusBarsAndHeaderDom,
 } from '../services/hudPatchService';
-import {
-  createLearnTrackControllers,
-  type LearnTrackControllers,
-} from '../services/learnTrackFactory';
+import type { LearnTrackControllers } from '../services/learnTrackFactory';
 import {
   getRoomThemeClasses,
   isNightRoomBackground,
@@ -200,7 +190,6 @@ import {
   renderCollapsibleSpeechAndChatHtml,
   renderCollapsibleStatusSectionHtml,
 } from '../services/roomHudLayoutService';
-import { loadWritingProgress } from '../modules/writing/writingEngine';
 import {
   bindLoginScreenEvents,
   renderLoginScreenHtml,
@@ -210,26 +199,14 @@ import {
   renderPreloaderHtml,
   updatePreloaderProgressDom,
 } from './modals/PreloaderScreen';
-import {
-  renderProgressReportModalHtml,
-  type ProgressReportFilter,
-} from './modals/ProgressReportModal';
-import {
-  bindSmartReviewModalEvents,
-  createInitialSmartReviewState,
-  renderSmartReviewModalHtml,
-  type SmartReviewModalState,
-} from './modals/SmartReviewModal';
-import {
-  bindParentalDashboardModalEvents,
-  createInitialParentalDashboardState,
-  renderParentalDashboardModalHtml,
-  type ParentalDashboardState,
-} from './modals/ParentalDashboardModal';
+import type { ProgressReportFilter } from './modals/ProgressReportModal';
+import type { SmartReviewModalState } from './modals/SmartReviewModal';
 import { UserProfileModalController } from './modals/UserProfileModal';
 
 const LOCAL_DEMO_KEY = 'miau_demo_profile_v1';
 const LOCAL_DEMO_MSGS_KEY = 'miau_demo_msgs_v1';
+const AUTH_PROFILE_CACHE_PREFIX = 'miau_pet_cache_v1_';
+const AUTH_MSGS_CACHE_PREFIX = 'miau_msgs_cache_v1_';
 const LOCAL_RANKING_KEY = 'miau_local_rankings_v1';
 const LOCAL_MATCH_HISTORY_PREFIX = 'miau_game_history_v1_';
 const SCREEN_PREFS_KEY = 'miau_screen_prefs_v1';
@@ -265,7 +242,7 @@ export class MiauAppUI {
   private screen: AppScreen = 'preloader';
   private authMode: 'login' | 'register' | 'forgot' = 'login';
   private showPassword = false;
-  private preloaderProgress = 0;
+  private preloaderProgress = 25;
 
   private firebaseUser: User | null = null;
   private isDemoSession = false;
@@ -327,7 +304,11 @@ export class MiauAppUI {
   private humanProfile: UserHumanProfile = createEmptyHumanProfile('guest');
   private learnPreviewLevel: SchoolingLevel | null = null;
   private activeLearnTrack: ActiveLearnTrack = 'none';
-  private learnTracks: LearnTrackControllers;
+  private learnTracks: LearnTrackControllers | null = null;
+  private educationBundle: typeof import('../services/educationBundle') | null = null;
+  private educationBundlePromise: Promise<typeof import('../services/educationBundle')> | null = null;
+  private pendingEducationTrack: string | null = null;
+  private pendingOpenSmartReview = false;
   private profileModal: UserProfileModalController;
   private ballController: InteractiveBallController | null = null;
   private activeRoom: HouseRoomId = 'living';
@@ -348,6 +329,8 @@ export class MiauAppUI {
   private parentalScreenLockError = '';
   private screenTimeTimer: number | null = null;
   private pendingParentalUnlockMinutes = 30;
+  private affectiveMemory: AffectiveMemoryProfile =
+    createEmptyAffectiveMemory('guest');
 
   constructor(
     container: HTMLElement,
@@ -455,7 +438,6 @@ export class MiauAppUI {
       },
       onToast: (msg) => this.showToast(msg),
     });
-    initCloudProgressSyncListeners();
     registerParentalSaveListener((ownerId, cfg) => {
       const currentOwner =
         this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'guest');
@@ -467,42 +449,6 @@ export class MiauAppUI {
           console.warn('Falha ao sincronizar controle parental na nuvem:', err);
         });
       }
-    });
-    this.learnTracks = createLearnTrackControllers({
-      getOwnerId: () =>
-        this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'guest'),
-      getHumanProfile: () => this.humanProfile,
-      getEquipped: () => this.profile.equipped,
-      isSoundEnabled: () => this.profile.soundEnabled,
-      onToggleSoundMute: () => this.toggleSoundMute(),
-      onGrantRewards: (coinsDelta, xpDelta) => {
-        this.ensureProfileDefaults();
-        this.addRewards(coinsDelta, xpDelta);
-        this.updateStatusBarsDOM();
-        void this.persistStats();
-      },
-      onExitToLearnHub: () => {
-        this.activeLearnTrack = 'none';
-        this.render();
-      },
-      onExitToMainMenu: () => {
-        this.activeLearnTrack = 'none';
-        this.activeModal = 'menu';
-        this.render();
-      },
-      onRequestTrackRerender: (trackId) => {
-        if (
-          this.screen === 'game' &&
-          this.activeModal === 'learn' &&
-          this.activeLearnTrack === trackId
-        ) {
-          this.render();
-        }
-      },
-      onLessonCompleted: ({ trackId }) => {
-        this.recordMissionProgress({ type: 'math_lesson', trackId });
-      },
-      onToast: (msg) => this.showToast(msg),
     });
     this.loadScreenPrefs();
     pwaService.subscribe(() => {
@@ -519,9 +465,85 @@ export class MiauAppUI {
     this.initLifecycle();
   }
 
+  private ensureEducationBundle(): Promise<typeof import('../services/educationBundle')> {
+    if (this.educationBundle) return Promise.resolve(this.educationBundle);
+    if (!this.educationBundlePromise) {
+      this.educationBundlePromise = import('../services/educationBundle')
+        .then((bundle) => {
+          this.educationBundle = bundle;
+          bundle.initCloudProgressSyncListeners();
+          this.learnTracks = bundle.createLearnTrackControllers({
+            getOwnerId: () =>
+              this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'guest'),
+            getHumanProfile: () => this.humanProfile,
+            getEquipped: () => this.profile.equipped,
+            isSoundEnabled: () => this.profile.soundEnabled,
+            onToggleSoundMute: () => this.toggleSoundMute(),
+            onGrantRewards: (coinsDelta, xpDelta) => {
+              this.ensureProfileDefaults();
+              this.addRewards(coinsDelta, xpDelta);
+              this.updateStatusBarsDOM();
+              void this.persistStats();
+            },
+            onExitToLearnHub: () => {
+              this.activeLearnTrack = 'none';
+              this.render();
+            },
+            onExitToMainMenu: () => {
+              this.activeLearnTrack = 'none';
+              this.activeModal = 'menu';
+              this.render();
+            },
+            onRequestTrackRerender: (trackId) => {
+              if (
+                this.screen === 'game' &&
+                this.activeModal === 'learn' &&
+                this.activeLearnTrack === trackId
+              ) {
+                this.render();
+              }
+            },
+            onLessonCompleted: ({ trackId, unitId, stars }) => {
+              this.recordMissionProgress({ type: 'math_lesson', trackId });
+              const allTracks = Object.values(EDUCATION_MODULES_BY_SCHOOLING).flat();
+              const foundTrack = allTracks.find((t) => t.id === trackId);
+              const trackTitle = foundTrack?.title || trackId;
+              const milestone = unitId
+                ? `Concluiu ${trackTitle} (${unitId}, ${stars}★)`
+                : `Concluiu ${trackTitle} (${stars}★)`;
+              this.recordAffectiveMilestone(milestone);
+            },
+            onToast: (msg) => this.showToast(msg),
+          });
+          if (this.pendingEducationTrack && this.learnTracks.hasTrack(this.pendingEducationTrack)) {
+            this.learnTracks.resetTrack(this.pendingEducationTrack);
+            this.activeLearnTrack = this.pendingEducationTrack;
+            this.pendingEducationTrack = null;
+          }
+          if (this.pendingOpenSmartReview) {
+            const ownerId =
+              this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'guest');
+            const session = bundle.buildSmartReviewSession({
+              ownerId,
+              schooling: this.humanProfile.schooling,
+            });
+            this.smartReviewState = bundle.createInitialSmartReviewState(session);
+            this.pendingOpenSmartReview = false;
+          }
+          return bundle;
+        })
+        .catch((err) => {
+          this.educationBundlePromise = null;
+          throw err;
+        });
+    }
+    return this.educationBundlePromise;
+  }
+
   private resetAllLearnTracks(): void {
     this.activeLearnTrack = 'none';
-    this.learnTracks.resetAll();
+    this.pendingEducationTrack = null;
+    this.learnTracks?.resetAll();
   }
 
   private loadScreenPrefs(): void {
@@ -607,6 +629,56 @@ export class MiauAppUI {
     this.cameraPermission = result;
   }
 
+  private loadCachedAuthProfile(uid: string): UserPetProfile | null {
+    try {
+      const raw = localStorage.getItem(`${AUTH_PROFILE_CACHE_PREFIX}${uid}`);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as UserPetProfile;
+      if (!parsed || typeof parsed !== 'object' || !parsed.stats) return null;
+      return { ...parsed, ownerId: uid };
+    } catch {
+      return null;
+    }
+  }
+
+  private saveCachedAuthProfile(uid: string, profile: UserPetProfile): void {
+    if (!uid) return;
+    try {
+      localStorage.setItem(
+        `${AUTH_PROFILE_CACHE_PREFIX}${uid}`,
+        JSON.stringify(profile)
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  private loadCachedAuthMessages(uid: string): ChatMessage[] | null {
+    try {
+      const raw = localStorage.getItem(`${AUTH_MSGS_CACHE_PREFIX}${uid}`);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as ChatMessage[]) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private saveCachedAuthMessages(uid: string, msgs: ChatMessage[]): void {
+    if (!uid) return;
+    try {
+      const recent = msgs.slice(-30).map((m) =>
+        m.audioDataUrl ? { ...m, audioDataUrl: undefined } : m
+      );
+      localStorage.setItem(
+        `${AUTH_MSGS_CACHE_PREFIX}${uid}`,
+        JSON.stringify(recent)
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
   private initLifecycle(): void {
     this.render();
     let preloaderFinished = false;
@@ -619,16 +691,196 @@ export class MiauAppUI {
     };
 
     const interval = window.setInterval(() => {
-      this.preloaderProgress = Math.min(100, this.preloaderProgress + 12);
+      const step = authResolved ? 20 : 6;
+      const cap = authResolved ? 100 : 88;
+      this.preloaderProgress = Math.min(cap, this.preloaderProgress + step);
       updatePreloaderProgressDom(this.root, this.preloaderProgress);
-      if (this.preloaderProgress >= 100) {
+      if (this.preloaderProgress >= 100 && authResolved) {
         clearInterval(interval);
         window.setTimeout(() => {
           preloaderFinished = true;
           tryAdvanceFromPreloader();
-        }, 250);
+        }, 70);
       }
-    }, 85);
+    }, 30);
+
+    const applyMessagesAndGreeting = (uid: string, msgs: ChatMessage[]) => {
+      this.messages =
+        msgs.length > 0
+          ? msgs
+          : [
+              {
+                id: 'welcome',
+                ownerId: uid,
+                sender: 'miau',
+                meowPrefix: INITIAL_GREETING.meowPrefix,
+                text: INITIAL_GREETING.text,
+                mood: 'playful',
+                createdAtMs: Date.now(),
+              },
+            ];
+      const lastMiau = [...this.messages]
+        .reverse()
+        .find((m) => m.sender === 'miau');
+      if (lastMiau) {
+        this.currentSpeech = {
+          meowPrefix: lastMiau.meowPrefix || 'Miau!',
+          text: lastMiau.text,
+        };
+        this.mood = lastMiau.mood;
+      }
+    };
+
+    const syncAuthenticatedUserFromCloud = async (
+      user: User,
+      startedFromCache: boolean,
+      syncInteractionBaseline: number
+    ) => {
+      try {
+        const [cloudProfile, msgs, humanProf, cloudParental, cloudMemory] =
+          await Promise.all([
+            loadOrCreatePetProfile(user),
+            loadMessages(user.uid),
+            loadUserHumanProfile(user, user.uid),
+            loadParentalControlCloud(user.uid).catch((err) => {
+              console.warn('Falha ao carregar controle parental da nuvem:', err);
+              return null;
+            }),
+            loadAffectiveMemoryCloud(user.uid).catch((err) => {
+              console.warn('Falha ao carregar memória afetiva da nuvem:', err);
+              return null;
+            }),
+          ]);
+
+        if (this.firebaseUser?.uid !== user.uid || this.isDemoSession) return;
+
+        const userInteractedDuringSync =
+          startedFromCache &&
+          this.lastUserInteractionAt > syncInteractionBaseline;
+
+        if (!userInteractedDuringSync) {
+          this.profile = cloudProfile;
+        } else {
+          const mergedOwned = Array.from(
+            new Set([
+              ...(cloudProfile.ownedItems || []),
+              ...(this.profile.ownedItems || []),
+            ])
+          ).slice(0, 50);
+          const mergedAchievements = Array.from(
+            new Set([
+              ...(cloudProfile.unlockedAchievements || []),
+              ...(this.profile.unlockedAchievements || []),
+            ])
+          ).slice(0, 50);
+          this.profile = {
+            ...cloudProfile,
+            ...this.profile,
+            ownedItems: mergedOwned,
+            unlockedAchievements: mergedAchievements,
+          };
+        }
+
+        this.ensureProfileDefaults();
+        this.saveCachedAuthProfile(user.uid, this.profile);
+        soundService.setEnabled(this.profile.soundEnabled);
+
+        this.humanProfile = humanProf;
+        const localParental = loadParentalControlConfig(user.uid);
+        const mergedParental = mergeParentalControlConfigs(
+          localParental,
+          cloudParental
+        );
+        this.parentalConfig = saveParentalControlConfig(mergedParental, {
+          notifyListener: false,
+        });
+        if (
+          !cloudParental ||
+          (localParental.updatedAtMs || 0) > (cloudParental.updatedAtMs || 0)
+        ) {
+          void saveParentalControlCloud(user.uid, this.parentalConfig).catch(
+            (err) => {
+              console.warn(
+                'Falha ao enviar controle parental inicial para a nuvem:',
+                err
+              );
+            }
+          );
+        }
+
+        const localMemory = loadAffectiveMemoryLocal(user.uid);
+        const mergedMemory = mergeAffectiveMemories(localMemory, cloudMemory);
+        const { memory: timedMemory } = recordMemoryActivityTime(
+          mergedMemory,
+          new Date(),
+          this.activeRoom
+        );
+        this.affectiveMemory = saveAffectiveMemoryLocal(timedMemory);
+        this.persistAffectiveMemoryCloudSafe();
+
+        if (!userInteractedDuringSync || this.messages.length === 0) {
+          applyMessagesAndGreeting(user.uid, msgs);
+          this.saveCachedAuthMessages(user.uid, this.messages);
+        } else if (msgs.length > 0) {
+          this.saveCachedAuthMessages(user.uid, msgs);
+        }
+
+        this.syncXR();
+        window.setTimeout(() => {
+          if (this.firebaseUser?.uid !== user.uid || this.isDemoSession) return;
+          void this.ensureEducationBundle()
+            .then((bundle) => bundle.hydrateUserCloudProgress(user.uid))
+            .then(() => {
+              if (
+                this.screen === 'game' &&
+                (this.activeModal === 'progress_report' ||
+                  this.activeModal === 'learn' ||
+                  this.activeModal === 'routine' ||
+                  this.activeModal === 'parental')
+              ) {
+                this.render();
+              }
+            })
+            .catch(() => {});
+        }, 2200);
+        void pushNotificationService
+          .initializeRuntime(user.uid, this.profile.petName, {
+            hunger: this.profile.stats.hunger,
+            hygiene: this.profile.stats.hygiene,
+            sleep: this.profile.stats.sleep,
+            isSleeping: this.isSleeping,
+          })
+          .then(() => {
+            const urlAct = pushNotificationService.consumeInitialUrlAction();
+            if (urlAct) this.handleNotificationDeepLink(urlAct);
+          });
+
+        if (startedFromCache && this.screen === 'game') {
+          if (this.activeModal === 'none') {
+            this.updateStatusBarsDOM();
+            this.updateCharacterSvgDOM();
+            if (!userInteractedDuringSync) {
+              this.updateSpeechDOM();
+            }
+          } else if (
+            this.activeModal === 'menu' ||
+            this.activeModal === 'profile' ||
+            this.activeModal === 'learn' ||
+            this.activeModal === 'parental' ||
+            this.activeModal === 'shop'
+          ) {
+            this.render();
+          }
+        }
+      } catch (err) {
+        console.error('Erro ao carregar perfil no Firestore:', err);
+        if (!startedFromCache) {
+          this.humanProfile = await loadUserHumanProfile(null, user.uid);
+          this.parentalConfig = loadParentalControlConfig(user.uid);
+          this.showToast('Conectado! Usando cache local enquanto sincroniza.');
+        }
+      }
+    };
 
     subscribeAuth(async (user) => {
       this.firebaseUser = user;
@@ -636,93 +888,34 @@ export class MiauAppUI {
         this.isDemoSession = false;
         this.alertedLowNeeds.clear();
         this.lastNeedAlertAt = 0;
-        try {
-          this.profile = await loadOrCreatePetProfile(user);
+
+        const cachedProfile = this.loadCachedAuthProfile(user.uid);
+        if (cachedProfile) {
+          // Instant boot from local cache while Firestore syncs in parallel
+          this.profile = cachedProfile;
           this.ensureProfileDefaults();
           soundService.setEnabled(this.profile.soundEnabled);
-          const [msgs, humanProf, cloudParental] = await Promise.all([
-            loadMessages(user.uid),
-            loadUserHumanProfile(user, user.uid),
-            loadParentalControlCloud(user.uid).catch((err) => {
-              console.warn('Falha ao carregar controle parental da nuvem:', err);
-              return null;
-            }),
-          ]);
-          this.humanProfile = humanProf;
-          const localParental = loadParentalControlConfig(user.uid);
-          const mergedParental = mergeParentalControlConfigs(
-            localParental,
-            cloudParental
-          );
-          this.parentalConfig = saveParentalControlConfig(mergedParental, {
-            notifyListener: false,
-          });
-          if (
-            !cloudParental ||
-            (localParental.updatedAtMs || 0) > (cloudParental.updatedAtMs || 0)
-          ) {
-            void saveParentalControlCloud(user.uid, this.parentalConfig).catch(
-              (err) => {
-                console.warn(
-                  'Falha ao enviar controle parental inicial para a nuvem:',
-                  err
-                );
-              }
-            );
-          }
-          this.messages =
-            msgs.length > 0
-              ? msgs
-              : [
-                  {
-                    id: 'welcome',
-                    ownerId: user.uid,
-                    sender: 'miau',
-                    meowPrefix: INITIAL_GREETING.meowPrefix,
-                    text: INITIAL_GREETING.text,
-                    mood: 'playful',
-                    createdAtMs: Date.now(),
-                  },
-                ];
-          const lastMiau = [...this.messages]
-            .reverse()
-            .find((m) => m.sender === 'miau');
-          if (lastMiau) {
-            this.currentSpeech = {
-              meowPrefix: lastMiau.meowPrefix || 'Miau!',
-              text: lastMiau.text,
-            };
-            this.mood = lastMiau.mood;
-          }
-          this.syncXR();
-          void hydrateUserCloudProgress(user.uid).then(() => {
-            if (
-              this.screen === 'game' &&
-              (this.activeModal === 'progress_report' ||
-                this.activeModal === 'learn' ||
-                this.activeModal === 'routine' ||
-                this.activeModal === 'parental')
-            ) {
-              this.render();
-            }
-          });
-          void pushNotificationService
-            .initializeRuntime(user.uid, this.profile.petName, {
-              hunger: this.profile.stats.hunger,
-              hygiene: this.profile.stats.hygiene,
-              sleep: this.profile.stats.sleep,
-              isSleeping: this.isSleeping,
-            })
-            .then(() => {
-              const urlAct = pushNotificationService.consumeInitialUrlAction();
-              if (urlAct) this.handleNotificationDeepLink(urlAct);
-            });
-        } catch (err) {
-          console.error('Erro ao carregar perfil no Firestore:', err);
           this.humanProfile = await loadUserHumanProfile(null, user.uid);
           this.parentalConfig = loadParentalControlConfig(user.uid);
-          this.showToast('Conectado! Usando cache local enquanto sincroniza.');
+          const localMem = loadAffectiveMemoryLocal(user.uid);
+          this.affectiveMemory = recordMemoryActivityTime(
+            localMem,
+            new Date(),
+            this.activeRoom
+          ).memory;
+          const cachedMsgs = this.loadCachedAuthMessages(user.uid) || [];
+          applyMessagesAndGreeting(user.uid, cachedMsgs);
+          this.syncXR();
+          const syncBaseline = this.lastUserInteractionAt;
+          void syncAuthenticatedUserFromCloud(user, true, syncBaseline);
+        } else {
+          await syncAuthenticatedUserFromCloud(
+            user,
+            false,
+            this.lastUserInteractionAt
+          );
         }
+
         if (this.screen === 'login') {
           this.maybeActivateFirstTimeOnboarding(user.uid);
           this.screen = 'game';
@@ -741,6 +934,7 @@ export class MiauAppUI {
         this.profileModal.disposeCameraStream();
         this.humanProfile = createEmptyHumanProfile('guest');
         this.parentalConfig = loadParentalControlConfig('guest');
+        this.affectiveMemory = createEmptyAffectiveMemory('guest');
         this.learnPreviewLevel = null;
         if (preloaderFinished) {
           this.screen = 'login';
@@ -998,6 +1192,10 @@ export class MiauAppUI {
       this.isSleeping,
       this.profile.petName
     );
+  }
+
+  public notifyStatus(msg: string): void {
+    this.showToast(msg);
   }
 
   private showToast(msg: string): void {
@@ -1437,6 +1635,7 @@ export class MiauAppUI {
       );
     }
     if (this.firebaseUser) {
+      this.saveCachedAuthProfile(this.firebaseUser.uid, this.profile);
       try {
         await saveStatsProgress(this.firebaseUser.uid, this.profile);
       } catch (e) {
@@ -1450,6 +1649,7 @@ export class MiauAppUI {
   private async persistShop(): Promise<void> {
     this.syncXR();
     if (this.firebaseUser) {
+      this.saveCachedAuthProfile(this.firebaseUser.uid, this.profile);
       try {
         await saveShopAction(this.firebaseUser.uid, this.profile);
       } catch (e) {
@@ -1462,6 +1662,7 @@ export class MiauAppUI {
 
   private async persistSettings(): Promise<void> {
     if (this.firebaseUser) {
+      this.saveCachedAuthProfile(this.firebaseUser.uid, this.profile);
       try {
         await saveSettings(this.firebaseUser.uid, this.profile);
       } catch (e) {
@@ -1544,6 +1745,7 @@ export class MiauAppUI {
         } else {
           this.messages.push(hydrated);
         }
+        this.saveCachedAuthMessages(this.firebaseUser.uid, this.messages);
         return;
       } catch (e) {
         console.warn('Falha ao salvar mensagem no Firestore:', e);
@@ -1575,6 +1777,12 @@ export class MiauAppUI {
     }
     this.ensureProfileDefaults();
     this.parentalConfig = loadParentalControlConfig('demo');
+    const demoMem = loadAffectiveMemoryLocal('demo');
+    this.affectiveMemory = recordMemoryActivityTime(
+      demoMem,
+      new Date(),
+      this.activeRoom
+    ).memory;
     this.humanProfile = createEmptyHumanProfile('demo');
     void loadUserHumanProfile(null, 'demo').then((hp) => {
       this.humanProfile = hp;
@@ -2151,14 +2359,11 @@ export class MiauAppUI {
     );
     this.refreshChatModalIfOpen();
 
-    // Proteção instantânea (<1ms) para menores de 18 anos ou Filtro Estrito antes de chamar a rede
-    if (
-      shouldApplyMinorSafety(
-        contextSnapshot.user.age,
-        this.parentalConfig.strictAiFilter
-      ) &&
-      isUnsafeTopicForMinorClient(trimmed)
-    ) {
+    const shouldSafetyFilter = shouldApplyMinorSafety(
+      contextSnapshot.user.age,
+      this.parentalConfig.strictAiFilter
+    );
+    if (shouldSafetyFilter && isUnsafeTopicForMinorClient(trimmed)) {
       this.currentSpeech = {
         meowPrefix: 'Miau!',
         text: MINOR_REFUSAL_TEXT,
@@ -2184,6 +2389,16 @@ export class MiauAppUI {
       return;
     }
 
+    const memChatRes = recordMemoryChatMessage(
+      this.affectiveMemory,
+      trimmed,
+      shouldSafetyFilter
+    );
+    if (memChatRes.changed) {
+      this.affectiveMemory = memChatRes.memory;
+      this.persistAffectiveMemoryCloudSafe();
+    }
+
     try {
       const reply = await askMiau({
         message: trimmed,
@@ -2193,6 +2408,10 @@ export class MiauAppUI {
         petName: this.profile.petName,
         temporalContext: contextSnapshot.temporal,
         userContext: contextSnapshot.user,
+        affectiveMemory: buildAffectiveMemoryContext(
+          this.affectiveMemory,
+          shouldSafetyFilter
+        ),
         strictFilter: this.parentalConfig.strictAiFilter,
       });
 
@@ -2372,6 +2591,15 @@ export class MiauAppUI {
           : isNewRecord
             ? `🏆 Novo Recorde em ${res.gameName}! +${totalCoinsGained} moedas`
             : `${res.gameName}: +${totalCoinsGained} moedas e +${res.xpEarned} XP!`
+      );
+    }
+    if (isNewRecord) {
+      this.recordAffectiveMilestone(
+        `Novo recorde em ${res.gameName} (${res.score} pts)`
+      );
+    } else if (res.performanceTier === 'gold') {
+      this.recordAffectiveMilestone(
+        `Medalha de Ouro em ${res.gameName} (${res.score} pts)`
       );
     }
     void this.persistStats();
@@ -3184,6 +3412,12 @@ export class MiauAppUI {
         mood: this.mood,
       });
     } else if (this.activeModal === 'chat') {
+      const chatUserAge = buildConversationContextSnapshot(this.humanProfile).user
+        .age;
+      const shouldFilterMem = shouldApplyMinorSafety(
+        chatUserAge,
+        this.parentalConfig.strictAiFilter
+      );
       body = renderChatModalHtml({
         petName: this.profile.petName,
         liveStatus: this.liveStatus,
@@ -3193,6 +3427,10 @@ export class MiauAppUI {
         soundEnabled: this.profile.soundEnabled,
         isRecordingMic: this.isRecordingMic,
         isThinking: this.isThinking,
+        memorySummary: formatAffectiveMemorySummary(
+          this.affectiveMemory,
+          shouldFilterMem
+        ),
       });
     } else if (this.activeModal === 'achievements') {
       body = renderAchievementsModalHtml(this.profile);
@@ -3212,11 +3450,21 @@ export class MiauAppUI {
       pushNotificationService.setOwner(ownerId);
       const pushPrefs = pushNotificationService.getPrefs(ownerId);
       const dailyMissions = loadDailyMissionsSnapshot(ownerId);
+      const writingProg = this.educationBundle
+        ? this.educationBundle.loadWritingProgress(ownerId)
+        : undefined;
+      if (!this.educationBundle) {
+        void this.ensureEducationBundle().then(() => {
+          if (this.screen === 'game' && this.activeModal === 'routine') {
+            this.render();
+          }
+        });
+      }
       body = renderRoutineModalHtml(
         this.profile,
         this.isSleeping,
         (slot, now) => this.isSlotInWindow(slot, now),
-        loadWritingProgress(ownerId),
+        writingProg,
         {
           supported: pushNotificationService.isSupported(),
           enabled: pushPrefs.enabled,
@@ -3256,19 +3504,61 @@ export class MiauAppUI {
       });
     } else if (this.activeModal === 'profile') {
       body = this.profileModal.render();
-    } else if (this.activeModal === 'learn') {
-      body =
-        this.activeLearnTrack !== 'none' &&
-        this.learnTracks.hasTrack(this.activeLearnTrack)
-          ? this.learnTracks.renderTrack(this.activeLearnTrack)
-          : renderLearnModalHtml(this.humanProfile, this.learnPreviewLevel);
-    } else if (this.activeModal === 'progress_report') {
-      const ownerId =
-        this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'guest');
-      body = renderProgressReportModalHtml(
-        buildEducationProgressReport(ownerId),
-        this.progressReportTab
-      );
+    } else if (
+      this.activeModal === 'learn' ||
+      this.activeModal === 'progress_report' ||
+      this.activeModal === 'smart_review' ||
+      this.activeModal === 'parental'
+    ) {
+      const edu = this.educationBundle;
+      if (!edu || !this.learnTracks) {
+        void this.ensureEducationBundle().then(() => {
+          if (
+            this.screen === 'game' &&
+            (this.activeModal === 'learn' ||
+              this.activeModal === 'progress_report' ||
+              this.activeModal === 'smart_review' ||
+              this.activeModal === 'parental')
+          ) {
+            this.render();
+          }
+        });
+        body = `
+          <div class="flex-1 flex flex-col items-center justify-center gap-3 text-[#4c2a85] py-12">
+            <div class="w-11 h-11 rounded-full border-4 border-purple-200 border-t-purple-700 animate-spin"></div>
+            <p class="font-extrabold text-sm">Carregando módulos educativos...</p>
+          </div>
+        `;
+      } else if (this.activeModal === 'learn') {
+        body =
+          this.activeLearnTrack !== 'none' &&
+          this.learnTracks.hasTrack(this.activeLearnTrack)
+            ? this.learnTracks.renderTrack(this.activeLearnTrack)
+            : edu.renderLearnModalHtml(this.humanProfile, this.learnPreviewLevel);
+      } else if (this.activeModal === 'progress_report') {
+        const ownerId =
+          this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'guest');
+        body = edu.renderProgressReportModalHtml(
+          edu.buildEducationProgressReport(ownerId),
+          this.progressReportTab
+        );
+      } else if (this.activeModal === 'smart_review' && this.smartReviewState) {
+        body = edu.renderSmartReviewModalHtml({
+          state: this.smartReviewState,
+          equipped: this.profile.equipped,
+          petName: this.profile.petName,
+        });
+      } else if (this.activeModal === 'parental') {
+        const ownerId =
+          this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'guest');
+        body = edu.renderParentalDashboardModalHtml({
+          state: this.parentalDashboardState,
+          config: this.parentalConfig,
+          report: edu.buildEducationProgressReport(ownerId),
+          isFirebaseAccount: Boolean(this.firebaseUser),
+          petName: this.profile.petName,
+        });
+      }
     } else if (this.activeModal === 'settings') {
       const ownerId =
         this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'guest');
@@ -3285,22 +3575,6 @@ export class MiauAppUI {
           webPushActive: pushNotificationService.hasActiveWebPushSubscription(),
         },
         pushTestPreview: this.pushTestPreview,
-      });
-    } else if (this.activeModal === 'smart_review' && this.smartReviewState) {
-      body = renderSmartReviewModalHtml({
-        state: this.smartReviewState,
-        equipped: this.profile.equipped,
-        petName: this.profile.petName,
-      });
-    } else if (this.activeModal === 'parental') {
-      const ownerId =
-        this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'guest');
-      body = renderParentalDashboardModalHtml({
-        state: this.parentalDashboardState,
-        config: this.parentalConfig,
-        report: buildEducationProgressReport(ownerId),
-        isFirebaseAccount: Boolean(this.firebaseUser),
-        petName: this.profile.petName,
       });
     } else if (this.activeModal === 'support') {
       body = renderSupportModalHtml(
@@ -3392,6 +3666,13 @@ export class MiauAppUI {
         this.activeRoom = nextRoom;
         this.kitchenFridgeOpen = false;
         this.isCleaningMode = false;
+        const { memory: roomMem } = recordMemoryActivityTime(
+          this.affectiveMemory,
+          new Date(),
+          nextRoom
+        );
+        this.affectiveMemory = roomMem;
+        this.persistAffectiveMemoryCloudSafe();
         hapticService.tap();
         this.render();
       });
@@ -3898,13 +4179,34 @@ export class MiauAppUI {
       });
     });
 
-    const launchGame = (id: GameId) => {
+    const launchGame = async (id: GameId) => {
       this.ensureProfileDefaults();
       const high = this.profile.gameRecords![id].highScore;
       this.activeMiniGame = id;
       this.render();
       const host = this.root.querySelector('#minigame-host') as HTMLElement | null;
       if (!host) return;
+      host.innerHTML = `
+        <div class="w-full h-full min-h-[260px] flex flex-col items-center justify-center gap-3 text-[#4c2a85]">
+          <div class="w-10 h-10 rounded-full border-4 border-purple-200 border-t-purple-700 animate-spin"></div>
+          <p class="font-bold text-sm">Carregando minijogo...</p>
+        </div>
+      `;
+      let games: typeof import('./MiniGames');
+      try {
+        games = await import('./MiniGames');
+      } catch (err) {
+        console.error('Erro ao carregar minijogos:', err);
+        this.activeMiniGame = 'none';
+        this.showToast('Não foi possível abrir o minijogo agora.');
+        this.render();
+        return;
+      }
+      if (this.activeMiniGame !== id) return;
+      const activeHost = this.root.querySelector('#minigame-host') as HTMLElement | null;
+      if (!activeHost) return;
+      activeHost.innerHTML = '';
+
       const onDone = (res: MiniGameResult) => void this.handleMiniGameComplete(res);
       const onExit = () => {
         this.miniGameCleanup?.();
@@ -3913,48 +4215,48 @@ export class MiauAppUI {
         this.render();
       };
       if (id === 'fish') {
-        this.miniGameCleanup = mountFishCatchGame(
-          host,
+        this.miniGameCleanup = games.mountFishCatchGame(
+          activeHost,
           onDone,
           onExit,
           high,
           this.toggleSoundMute
         );
       } else if (id === 'memory') {
-        this.miniGameCleanup = mountMemoryGame(
-          host,
+        this.miniGameCleanup = games.mountMemoryGame(
+          activeHost,
           onDone,
           onExit,
           high,
           this.toggleSoundMute
         );
       } else if (id === 'escape') {
-        this.miniGameCleanup = mountEscapeRunGame(
-          host,
+        this.miniGameCleanup = games.mountEscapeRunGame(
+          activeHost,
           onDone,
           onExit,
           high,
           this.toggleSoundMute
         );
       } else if (id === 'pacmiau') {
-        this.miniGameCleanup = mountPacMiauGame(
-          host,
+        this.miniGameCleanup = games.mountPacMiauGame(
+          activeHost,
           onDone,
           onExit,
           high,
           this.toggleSoundMute
         );
       } else if (id === 'maze') {
-        this.miniGameCleanup = mountMilkMazeGame(
-          host,
+        this.miniGameCleanup = games.mountMilkMazeGame(
+          activeHost,
           onDone,
           onExit,
           high,
           this.toggleSoundMute
         );
       } else {
-        this.miniGameCleanup = mountGalaxyRatGame(
-          host,
+        this.miniGameCleanup = games.mountGalaxyRatGame(
+          activeHost,
           onDone,
           onExit,
           high,
@@ -3963,12 +4265,12 @@ export class MiauAppUI {
       }
     };
 
-    this.root.querySelector('#start-fish-game')?.addEventListener('click', () => launchGame('fish'));
-    this.root.querySelector('#start-memory-game')?.addEventListener('click', () => launchGame('memory'));
-    this.root.querySelector('#start-escape-game')?.addEventListener('click', () => launchGame('escape'));
-    this.root.querySelector('#start-galaxy-game')?.addEventListener('click', () => launchGame('galaxy'));
-    this.root.querySelector('#start-pacmiau-game')?.addEventListener('click', () => launchGame('pacmiau'));
-    this.root.querySelector('#start-maze-game')?.addEventListener('click', () => launchGame('maze'));
+    this.root.querySelector('#start-fish-game')?.addEventListener('click', () => void launchGame('fish'));
+    this.root.querySelector('#start-memory-game')?.addEventListener('click', () => void launchGame('memory'));
+    this.root.querySelector('#start-escape-game')?.addEventListener('click', () => void launchGame('escape'));
+    this.root.querySelector('#start-galaxy-game')?.addEventListener('click', () => void launchGame('galaxy'));
+    this.root.querySelector('#start-pacmiau-game')?.addEventListener('click', () => void launchGame('pacmiau'));
+    this.root.querySelector('#start-maze-game')?.addEventListener('click', () => void launchGame('maze'));
 
     // Routine modal quick actions
     this.root.querySelector('#btn-routine-feed')?.addEventListener('click', () => {
@@ -3991,8 +4293,12 @@ export class MiauAppUI {
       .querySelector('#btn-routine-open-writing')
       ?.addEventListener('click', () => {
         this.learnPreviewLevel = null;
-        this.learnTracks.resetTrack('infantil_escrita');
-        this.activeLearnTrack = 'infantil_escrita';
+        if (this.learnTracks) {
+          this.learnTracks.resetTrack('infantil_escrita');
+          this.activeLearnTrack = 'infantil_escrita';
+        } else {
+          this.pendingEducationTrack = 'infantil_escrita';
+        }
         this.activeModal = 'learn';
         this.render();
       });
@@ -4281,6 +4587,21 @@ export class MiauAppUI {
             if (userSay || miauSay) {
               void (async () => {
                 if (userSay) {
+                  const liveAge = buildConversationContextSnapshot(
+                    this.humanProfile
+                  ).user.age;
+                  const memLive = recordMemoryChatMessage(
+                    this.affectiveMemory,
+                    userSay,
+                    shouldApplyMinorSafety(
+                      liveAge,
+                      this.parentalConfig.strictAiFilter
+                    )
+                  );
+                  if (memLive.changed) {
+                    this.affectiveMemory = memLive.memory;
+                    this.persistAffectiveMemoryCloudSafe();
+                  }
                   await this.persistMessage(
                     {
                       sender: 'user',
@@ -4330,9 +4651,17 @@ export class MiauAppUI {
           const liveUserAge = buildConversationContextSnapshot(
             this.humanProfile
           ).user.age;
+          const liveMemorySummary = formatAffectiveMemorySummary(
+            this.affectiveMemory,
+            shouldApplyMinorSafety(
+              liveUserAge,
+              this.parentalConfig.strictAiFilter
+            )
+          );
           await session.start(
             liveUserAge,
-            this.parentalConfig.strictAiFilter
+            this.parentalConfig.strictAiFilter,
+            liveMemorySummary
           );
         } catch (err) {
           hadLiveError = true;
@@ -4373,9 +4702,11 @@ export class MiauAppUI {
 
     const openEducationTrack = (trackId: string) => {
       this.activeModal = 'learn';
-      if (this.learnTracks.hasTrack(trackId)) {
+      if (this.learnTracks?.hasTrack(trackId)) {
         this.learnTracks.resetTrack(trackId);
         this.activeLearnTrack = trackId;
+      } else {
+        this.pendingEducationTrack = trackId;
       }
       this.render();
     };
@@ -4384,7 +4715,7 @@ export class MiauAppUI {
       this.profileModal.bind(this.root);
     }
 
-    if (this.activeModal === 'progress_report') {
+    if (this.activeModal === 'progress_report' && this.educationBundle) {
       this.root
         .querySelector('#btn-report-back')
         ?.addEventListener('click', () => {
@@ -4413,14 +4744,15 @@ export class MiauAppUI {
       });
     }
 
-    if (this.activeModal === 'learn') {
+    if (this.activeModal === 'learn' && this.educationBundle && this.learnTracks) {
+      const edu = this.educationBundle;
       if (
         this.activeLearnTrack !== 'none' &&
         this.learnTracks.hasTrack(this.activeLearnTrack)
       ) {
         this.learnTracks.bindTrack(this.activeLearnTrack, this.root);
       } else {
-        bindLearnModalEvents(this.root, {
+        edu.bindLearnModalEvents(this.root, {
           onBackToMenu: () => {
             this.activeModal = 'menu';
             this.render();
@@ -4437,11 +4769,11 @@ export class MiauAppUI {
           onOpenSmartReview: () => {
             const ownerId =
               this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'guest');
-            const session = buildSmartReviewSession({
+            const session = edu.buildSmartReviewSession({
               ownerId,
               schooling: this.humanProfile.schooling,
             });
-            this.smartReviewState = createInitialSmartReviewState(session);
+            this.smartReviewState = edu.createInitialSmartReviewState(session);
             this.activeModal = 'smart_review';
             this.render();
           },
@@ -4454,9 +4786,14 @@ export class MiauAppUI {
       }
     }
 
-    if (this.activeModal === 'smart_review' && this.smartReviewState) {
+    if (
+      this.activeModal === 'smart_review' &&
+      this.smartReviewState &&
+      this.educationBundle
+    ) {
+      const edu = this.educationBundle;
       const srState = this.smartReviewState;
-      bindSmartReviewModalEvents(this.root, srState, {
+      edu.bindSmartReviewModalEvents(this.root, srState, {
         onBack: () => {
           this.activeModal = 'learn';
           this.render();
@@ -4469,7 +4806,7 @@ export class MiauAppUI {
         onCompleteSession: (score, total) => {
           const ownerId =
             this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'guest');
-          const res = markSmartReviewCompleted(ownerId, score, total);
+          const res = edu.markSmartReviewCompleted(ownerId, score, total);
           this.parentalConfig = recordCompletedLesson(ownerId);
           this.ensureProfileDefaults();
           this.addRewards(res.coinsReward, res.xpReward);
@@ -4486,20 +4823,20 @@ export class MiauAppUI {
         onRestartSession: () => {
           const ownerId =
             this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'guest');
-          const session = buildSmartReviewSession({
+          const session = edu.buildSmartReviewSession({
             ownerId,
             schooling: this.humanProfile.schooling,
           });
-          this.smartReviewState = createInitialSmartReviewState(session);
+          this.smartReviewState = edu.createInitialSmartReviewState(session);
           this.render();
         },
       });
     }
 
-    if (this.activeModal === 'parental') {
+    if (this.activeModal === 'parental' && this.educationBundle) {
       const ownerId =
         this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'guest');
-      bindParentalDashboardModalEvents(
+      this.educationBundle.bindParentalDashboardModalEvents(
         this.root,
         this.parentalDashboardState,
         this.parentalConfig,
@@ -4969,13 +5306,14 @@ export class MiauAppUI {
     this.root.querySelector('#btn-enter-xr')?.addEventListener('click', () => {
       this.activeModal = 'none';
       this.render();
+      this.showToast('Preparando Sala 3D e WebXR...');
       this.xrBridge?.enterXRMode();
     });
 
     this.root.querySelector('#btn-open-ar')?.addEventListener('click', () => {
       this.activeModal = 'none';
       this.render();
-      this.openARCamera();
+      void this.openARCamera();
     });
 
     this.root.querySelector('#btn-open-support')?.addEventListener('click', () => {
@@ -5047,6 +5385,7 @@ export class MiauAppUI {
       this.humanProfile = createEmptyHumanProfile('guest');
       this.smartReviewState = null;
       this.parentalConfig = loadParentalControlConfig('guest');
+      this.affectiveMemory = createEmptyAffectiveMemory('guest');
       this.parentalDashboardState = createInitialParentalDashboardState();
       this.learnPreviewLevel = null;
       this.resetAllLearnTracks();
@@ -5055,6 +5394,31 @@ export class MiauAppUI {
       }
       this.screen = 'login';
       this.render();
+    });
+  }
+
+  private recordAffectiveMilestone(milestoneLabel: string): void {
+    const age = buildConversationContextSnapshot(this.humanProfile).user.age;
+    const applySafety = shouldApplyMinorSafety(
+      age,
+      this.parentalConfig.strictAiFilter
+    );
+    const { memory, changed } = recordMemoryMilestone(
+      this.affectiveMemory,
+      milestoneLabel,
+      applySafety
+    );
+    if (changed) {
+      this.affectiveMemory = memory;
+      this.persistAffectiveMemoryCloudSafe();
+    }
+  }
+
+  private persistAffectiveMemoryCloudSafe(): void {
+    const uid = this.firebaseUser?.uid;
+    if (!uid || this.isDemoSession) return;
+    void saveAffectiveMemoryCloud(uid, this.affectiveMemory).catch((err) => {
+      console.warn('Falha ao salvar memória afetiva na nuvem:', err);
     });
   }
 
@@ -5088,26 +5452,32 @@ export class MiauAppUI {
     this.render();
   }
 
-  private openARCamera(): void {
+  private async openARCamera(): Promise<void> {
     this.arCamera?.destroy();
-    this.arCamera = new MiauARCamera({
-      petName: this.profile.petName,
-      initialMood: this.mood,
-      initialEquipped: this.profile.equipped,
-      ownedItems: this.profile.ownedItems,
-      onPetReward: () => {
-        this.handlePetInteraction();
-      },
-      onEquipChange: (newEquipped) => {
-        this.profile.equipped = { ...newEquipped };
-        this.render();
-        void this.persistShop();
-      },
-      onClose: () => {
-        this.arCamera = null;
-        void this.refreshCameraPermissionState();
-      },
-    });
+    try {
+      const { MiauARCamera } = await import('./MiauARCamera');
+      this.arCamera = new MiauARCamera({
+        petName: this.profile.petName,
+        initialMood: this.mood,
+        initialEquipped: this.profile.equipped,
+        ownedItems: this.profile.ownedItems,
+        onPetReward: () => {
+          this.handlePetInteraction();
+        },
+        onEquipChange: (newEquipped) => {
+          this.profile.equipped = { ...newEquipped };
+          this.render();
+          void this.persistShop();
+        },
+        onClose: () => {
+          this.arCamera = null;
+          void this.refreshCameraPermissionState();
+        },
+      });
+    } catch (err) {
+      console.error('Erro ao carregar câmera AR:', err);
+      this.showToast('Não foi possível abrir a câmera AR agora.');
+    }
   }
 
   private closeActiveModal(): void {

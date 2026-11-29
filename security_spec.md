@@ -12,6 +12,7 @@
 9. Daily coin economy under `/users/{userId}/economy/daily` requires `docId == 'daily'`, valid `YYYY-MM-DD` `dateKey`, bounded integer caps (`petCoinsToday <= 500`, `ballCoinsToday <= 500`, `minigameCoinsToday <= 2000`), and parent `/users/{userId}` ownership.
 10. Parental control configuration under `/users/{userId}/private/parental` requires `docId == 'parental'`, `ownerId == request.auth.uid == userId`, hashed PIN (`pinHash.size() <= 64`), `dailyScreenLimitMin in [0, 480]`, valid `HH:MM` quiet hours strings, bounded 14-entry daily maps, and immutable `ownerId`/`createdAt`.
 11. Public minigame leaderboard entries under `/rankings/{userId}` require `ownerId == request.auth.uid == userId`, bounded `playerName`/`petName`/`totalScore`/`bestStage`/`coinsEarned`, optional `schooling` validated against the schooling enum (`''`, `educacao_infantil`, `fundamental_1`, `fundamental_2`, `medio`, `superior_outro`), and `updatedAt == request.time`.
+12. Affective memory under `/users/{userId}/private/memory` requires `docId == 'memory'`, `ownerId == request.auth.uid == userId`, bounded arrays (`favoriteTopics <= 8`, `recentMilestones <= 10`), valid `playTimePreference` (`morning`, `afternoon`, `night`, `any`) and `preferredRoom`, integer `activityCounts` (`morning`, `afternoon`, `night` in `[0, 100000]`), bounded `lastConversationSummary` (`<= 180`), and immutable `ownerId`/`createdAt`.
 
 
 ## Dirty Dozen Payloads (Expected: PERMISSION_DENIED)

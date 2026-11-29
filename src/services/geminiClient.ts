@@ -1,4 +1,5 @@
 import type {
+  AffectiveMemoryContext,
   ChatMessage,
   ChatTemporalContext,
   ChatUserContext,
@@ -172,6 +173,7 @@ export async function askMiau(params: {
   petName: string;
   temporalContext?: ChatTemporalContext;
   userContext?: ChatUserContext;
+  affectiveMemory?: AffectiveMemoryContext;
   strictFilter?: boolean;
 }): Promise<MiauChatResponse> {
   let res: Response;
@@ -190,6 +192,7 @@ export async function askMiau(params: {
         petName: params.petName,
         temporalContext: params.temporalContext,
         userContext: params.userContext,
+        affectiveMemory: params.affectiveMemory,
         strictFilter: Boolean(params.strictFilter),
       }),
     });

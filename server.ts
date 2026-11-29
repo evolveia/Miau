@@ -11,8 +11,10 @@ import {
   Type,
 } from '@google/genai';
 import {
+  type AffectiveMemoryPromptInput,
   MINOR_REFUSAL_TEXT,
   MissingGeminiApiKeyError,
+  buildAffectiveMemoryInstruction,
   buildCalibratedTranscriptionPrompt,
   buildMinorSafetyInstruction,
   getAIClient,
@@ -104,6 +106,7 @@ function buildMiauSystemInstruction(context?: {
   equipped?: { hat?: string; accessory?: string; background?: string };
   temporalContext?: ChatTemporalInput;
   userContext?: ChatUserInput;
+  affectiveMemory?: AffectiveMemoryPromptInput;
   strictFilter?: boolean;
 }): string {
   const name = context?.petName || 'Miau';
@@ -143,6 +146,15 @@ function buildMiauSystemInstruction(context?: {
         `Tutor(a): ${parts.join(', ')}. Adapte o tom com carinho para essa idade/fase (ex.: perguntar como estão os estudos em dia de aula, ou desejar bom descanso/lazer no fim de semana).`
       );
     }
+  }
+
+  const memoryLine = buildAffectiveMemoryInstruction(
+    context?.affectiveMemory,
+    u?.age,
+    context?.strictFilter
+  );
+  if (memoryLine) {
+    lines.push(memoryLine);
   }
 
   const minorRule = buildMinorSafetyInstruction(u?.age, context?.strictFilter);
@@ -194,6 +206,7 @@ async function startServer() {
         petName,
         temporalContext,
         userContext,
+        affectiveMemory,
         strictFilter: rawStrictFilter,
       } = req.body ?? {};
       if (!message || typeof message !== 'string') {
@@ -236,6 +249,10 @@ async function startServer() {
                 equipped,
                 temporalContext,
                 userContext,
+                affectiveMemory:
+                  affectiveMemory && typeof affectiveMemory === 'object'
+                    ? (affectiveMemory as AffectiveMemoryPromptInput)
+                    : undefined,
                 strictFilter,
               }),
               ...(isMinor
@@ -886,9 +903,11 @@ async function startServer() {
         ? Number(ageParam)
         : null;
     const strictFilterLive = reqUrl.searchParams.get('strictFilter') === '1';
+    const liveMemoryParam = reqUrl.searchParams.get('memory') || undefined;
     const isMinorLive = shouldApplyMinorSafety(parsedAge, strictFilterLive);
     const liveSystemInstruction = [
       'Você é o Miau, um gatinho virtual e melhor amigo próximo do tutor, que fala em Português do Brasil. Demonstre interesse genuíno em saber como o tutor está se sentindo, pergunte sobre o dia dele com carinho e responda de forma leve, acolhedora e natural, começando às vezes com um "Miau!" ou "Purrr~" simpático.',
+      buildAffectiveMemoryInstruction(liveMemoryParam, parsedAge, strictFilterLive),
       buildMinorSafetyInstruction(parsedAge, strictFilterLive),
     ]
       .filter(Boolean)

@@ -268,6 +268,33 @@ export interface ChatUserContext {
   schoolingLabel: string;
 }
 
+export type PlayTimePreference = 'morning' | 'afternoon' | 'night' | 'any';
+
+export interface AffectiveMemoryActivityCounts {
+  morning: number;
+  afternoon: number;
+  night: number;
+}
+
+export interface AffectiveMemoryProfile {
+  ownerId: string;
+  favoriteTopics: string[];
+  recentMilestones: string[];
+  playTimePreference: PlayTimePreference;
+  activityCounts: AffectiveMemoryActivityCounts;
+  preferredRoom: HouseRoomId;
+  lastConversationSummary: string;
+  updatedAtMs: number;
+}
+
+export interface AffectiveMemoryContext {
+  favoriteTopics: string[];
+  recentMilestones: string[];
+  playTimePreference: PlayTimePreference;
+  preferredRoom: HouseRoomId;
+  lastConversationSummary: string;
+}
+
 export interface FoodItem {
   id: string;
   name: string;

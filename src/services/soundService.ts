@@ -654,7 +654,11 @@ export class LiveVoiceSession {
     return output;
   }
 
-  async start(userAge?: number | null, strictFilter = false): Promise<void> {
+  async start(
+    userAge?: number | null,
+    strictFilter = false,
+    memorySummary?: string
+  ): Promise<void> {
     this.hasErrored = false;
     this.manualStop = false;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -664,6 +668,9 @@ export class LiveVoiceSession {
     }
     if (strictFilter) {
       qs.set('strictFilter', '1');
+    }
+    if (memorySummary && memorySummary.trim()) {
+      qs.set('memory', memorySummary.trim().slice(0, 260));
     }
     const queryString = qs.toString();
     const ws = new WebSocket(

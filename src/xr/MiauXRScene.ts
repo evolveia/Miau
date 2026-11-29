@@ -9,6 +9,14 @@ import {
   THEME_VISUAL_CONFIGS,
   type ThemedEnvironmentsBuildResult,
 } from './ThemedEnvironments3D';
+import { BallPhysics3D } from './ballPhysics3D';
+import {
+  buildMissingMiau3DHatsAndAccessories,
+  SUPPORTED_3D_ACCESSORY_IDS,
+  SUPPORTED_3D_HAT_IDS,
+} from './miau3DAccessories';
+
+export { SUPPORTED_3D_ACCESSORY_IDS, SUPPORTED_3D_HAT_IDS };
 
 export interface MiauXRCallbacks {
   onPet: () => void;
@@ -102,7 +110,6 @@ const _camPos = new THREE.Vector3();
 const _lookTarget = new THREE.Vector3();
 const _tapWorld = new THREE.Vector3();
 const _tapLocal = new THREE.Vector3();
-const _ballImpulse = new THREE.Vector3();
 const _ndc = new THREE.Vector2();
 
 const STAGE_POS = new THREE.Vector3(0, 0.72, -1.25);
@@ -170,10 +177,15 @@ export class MiauXRScene extends xb.Script {
   private tapRingMesh?: THREE.Mesh;
   private tapRingTimer = 0;
 
-  // Ball physics
+  // Ball physics (Rapier3D + smooth pre-WASM fallback)
   private ballPos = new THREE.Vector3().copy(BALL_HOME);
-  private ballVel = new THREE.Vector3();
-  private ballActive = false;
+  private ballPhysics = new BallPhysics3D({
+    homePosition: BALL_HOME,
+    floorTopY: 0.024,
+    ballRadius: 0.056,
+    maxRugRadius: 0.86,
+    restitution: 0.76,
+  });
   private ballKickCooldown = 0;
 
   // Floating particle pools (bubbles, hearts, stars)
@@ -314,6 +326,7 @@ export class MiauXRScene extends xb.Script {
     this.applyBackgroundTheme(this.activeBackgroundId);
     this.bindTouchNavigation();
     this.resetCameraView();
+    void this.ballPhysics.init();
   }
 
   private buildCozyRoomStage(): void {
@@ -1157,7 +1170,18 @@ export class MiauXRScene extends xb.Script {
     cape.add(capeCloth, capeClasp);
     this.accGroups['acc_cape'] = cape;
 
-    Object.values(this.accGroups).forEach((g) => this.petGroup.add(g));
+    buildMissingMiau3DHatsAndAccessories(this.hatGroups, this.accGroups, {
+      whiteMat,
+      darkMat,
+      goldMat,
+    });
+
+    Object.values(this.hatGroups).forEach((g) => {
+      if (!g.parent) this.petGroup.add(g);
+    });
+    Object.values(this.accGroups).forEach((g) => {
+      if (!g.parent) this.petGroup.add(g);
+    });
 
     this.petGroup.traverse((obj) => {
       obj.userData.miauAction = 'pet';
@@ -1405,7 +1429,6 @@ export class MiauXRScene extends xb.Script {
       this.callbacks.onToggleSleep();
     }
     this.ballProp?.triggerPop();
-    this.ballActive = true;
     this.ballKickCooldown = 0.35;
 
     if (localTarget) {
@@ -1415,24 +1438,19 @@ export class MiauXRScene extends xb.Script {
         localTarget.z *= RUG_WALK_RADIUS / clampedR;
       }
       this.showTapRingAt(localTarget, 0x38bdf8);
-      _ballImpulse
-        .set(localTarget.x - this.ballPos.x, 0, localTarget.z - this.ballPos.z)
-        .multiplyScalar(2.4);
-      if (_ballImpulse.length() < 0.8) {
-        _ballImpulse.normalize().multiplyScalar(1.25);
-      }
-      this.ballVel.set(_ballImpulse.x, 2.25, _ballImpulse.z);
+      this.ballPhysics.throwToward(localTarget.x, localTarget.z, 2.75);
     } else {
       // Throw directly toward Miau so the ball always heads to the cat
       const dx = this.petPos.x - this.ballPos.x;
       const dz = this.petPos.z - this.ballPos.z;
       const dist = Math.hypot(dx, dz);
       const angleToPet = Math.atan2(dz, dx) + (Math.random() - 0.5) * 0.24;
-      const speed = THREE.MathUtils.clamp(dist * 1.95, 1.15, 2.25);
-      this.ballVel.set(
-        Math.cos(angleToPet) * speed,
-        2.1,
-        Math.sin(angleToPet) * speed
+      const speed = THREE.MathUtils.clamp(dist * 1.95, 1.25, 2.35);
+      this.ballPhysics.kickAlong(
+        Math.cos(angleToPet),
+        Math.sin(angleToPet),
+        speed,
+        2.55
       );
     }
 
@@ -1986,56 +2004,16 @@ export class MiauXRScene extends xb.Script {
       this.ballKickCooldown = Math.max(0, this.ballKickCooldown - dt);
     }
 
-    if (!this.ballActive) {
-      this.ballProp.position.set(this.ballPos.x, 0.078, this.ballPos.z);
-      return;
-    }
+    const res = this.ballPhysics.step(dt);
+    this.ballPos.set(res.x, res.y, res.z);
+    this.ballProp.position.set(res.x, res.y, res.z);
+    this.ballMeshGroup.quaternion.set(res.qx, res.qy, res.qz, res.qw);
 
-    // Gravity + velocity integration
-    this.ballVel.y -= 6.2 * dt;
-    this.ballPos.addScaledVector(this.ballVel, dt);
-
-    // Floor bounce
-    const minY = 0.078;
-    if (this.ballPos.y <= minY) {
-      this.ballPos.y = minY;
-      if (Math.abs(this.ballVel.y) > 0.42) {
-        this.ballVel.y = -this.ballVel.y * 0.66;
-      } else {
-        this.ballVel.y = 0;
+    if (res.justBounced && res.bounceSpeed > 0.75) {
+      if (soundService.enabled) {
+        soundService.playBubble();
       }
-      // Rolling friction
-      const damp = Math.exp(-2.1 * dt);
-      this.ballVel.x *= damp;
-      this.ballVel.z *= damp;
-    }
-
-    // Keep ball inside rug perimeter
-    const r = Math.hypot(this.ballPos.x, this.ballPos.z);
-    const maxBallR = 0.86;
-    if (r > maxBallR) {
-      const nx = this.ballPos.x / r;
-      const nz = this.ballPos.z / r;
-      this.ballPos.x = nx * maxBallR;
-      this.ballPos.z = nz * maxBallR;
-      const dot = this.ballVel.x * nx + this.ballVel.z * nz;
-      if (dot > 0) {
-        this.ballVel.x -= 1.7 * dot * nx;
-        this.ballVel.z -= 1.7 * dot * nz;
-      }
-    }
-
-    // Spin ball visually as it moves
-    this.ballMeshGroup.rotation.x += this.ballVel.z * dt * 12;
-    this.ballMeshGroup.rotation.z -= this.ballVel.x * dt * 12;
-    this.ballProp.position.copy(this.ballPos);
-
-    if (
-      this.ballPos.y <= minY + 0.002 &&
-      this.ballVel.lengthSq() < 0.008
-    ) {
-      this.ballActive = false;
-      this.ballVel.set(0, 0, 0);
+      hapticService.tap();
     }
   }
 
@@ -2090,12 +2068,12 @@ export class MiauXRScene extends xb.Script {
       // Arrived! Trigger context reaction if chasing ball or visiting prop
       if (this.petState === 'chase_ball' && this.ballKickCooldown <= 0) {
         this.ballKickCooldown = 0.9;
-        this.ballActive = true;
         const kickAngle = Math.random() * Math.PI * 2;
-        this.ballVel.set(
-          Math.cos(kickAngle) * 1.35,
-          1.75,
-          Math.sin(kickAngle) * 1.35
+        this.ballPhysics.kickAlong(
+          Math.cos(kickAngle),
+          Math.sin(kickAngle),
+          1.45,
+          2.1
         );
         this.triggerSpin();
         this.spawnParticles('star', 5);
@@ -2422,6 +2400,7 @@ export class MiauXRScene extends xb.Script {
     this.heartMat.dispose();
     this.starParticleGeo.dispose();
     this.starParticleMat.dispose();
+    this.ballPhysics.dispose();
     this.newEnvs?.dispose();
     this.envTexture?.dispose();
   }

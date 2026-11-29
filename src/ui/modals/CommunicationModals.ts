@@ -87,6 +87,7 @@ export function renderChatModalHtml(params: {
   soundEnabled: boolean;
   isRecordingMic?: boolean;
   isThinking?: boolean;
+  memorySummary?: string;
 }): string {
   return `
     <div class="flex items-center justify-between gap-2 mb-2.5 shrink-0">
@@ -114,6 +115,12 @@ export function renderChatModalHtml(params: {
         <button id="modal-close" type="button" class="w-9 h-9 rounded-full bg-white/90 border border-purple-200 text-purple-800 font-bold">✕</button>
       </div>
     </div>
+
+    ${
+      params.memorySummary
+        ? `<div class="mb-2 px-3 py-1.5 rounded-2xl bg-purple-50/90 border border-purple-200/80 text-[11px] font-bold text-[#4c2a85] truncate shrink-0" title="${escapeHtml(params.memorySummary)}">🧠 ${escapeHtml(params.petName)} lembra: ${escapeHtml(params.memorySummary)}</div>`
+        : ''
+    }
 
     <div class="mb-2 bg-white/85 border border-purple-200 rounded-2xl p-2.5 flex items-center justify-between gap-2 shrink-0">
       <div class="min-w-0">

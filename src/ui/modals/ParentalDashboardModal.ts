@@ -1,11 +1,13 @@
 import {
   SCREEN_LIMIT_OPTIONS,
+  createInitialParentalDashboardState,
   generateAdultMathChallenge,
   getScreenLimitStatus,
   getWeeklySummary,
   verifyParentalPin,
   type AdultMathChallenge,
   type ParentalControlConfig,
+  type ParentalDashboardState,
 } from '../../services/parentalControlService';
 import {
   getStrongestAndWeakestModules,
@@ -13,23 +15,7 @@ import {
 } from '../../services/progressReportService';
 import { escapeHtml } from '../../utils/html';
 
-export interface ParentalDashboardState {
-  mode: 'gate' | 'dashboard';
-  challenge: AdultMathChallenge;
-  pinError: string;
-  pinFeedback: string;
-  gateNotice: string;
-}
-
-export function createInitialParentalDashboardState(): ParentalDashboardState {
-  return {
-    mode: 'gate',
-    challenge: generateAdultMathChallenge(),
-    pinError: '',
-    pinFeedback: '',
-    gateNotice: '',
-  };
-}
+export { createInitialParentalDashboardState, type ParentalDashboardState };
 
 export interface ParentalDashboardCallbacks {
   onBack: () => void;

@@ -780,6 +780,111 @@ export function buildMinorSafetyInstruction(
   ].join('\n');
 }
 
+export interface AffectiveMemoryPromptInput {
+  favoriteTopics?: unknown;
+  recentMilestones?: unknown;
+  playTimePreference?: unknown;
+  preferredRoom?: unknown;
+  lastConversationSummary?: unknown;
+}
+
+const MEMORY_ROOM_NAMES_PT: Record<string, string> = {
+  living: 'Sala de Estar',
+  kitchen: 'Cozinha',
+  bathroom: 'Banheiro',
+  bedroom: 'Quarto',
+  playroom: 'Sala de Brincar',
+};
+
+const MEMORY_TIME_PREF_PT: Record<string, string> = {
+  morning: 'prefere brincar de manhã',
+  afternoon: 'prefere brincar à tarde',
+  night: 'prefere brincar de noite',
+};
+
+function sanitizeAffectiveMemoryText(
+  raw: unknown,
+  maxLen: number,
+  isMinor: boolean
+): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/[<>`{}\[\]]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+  if (!cleaned) return '';
+  if (isMinor && isUnsafeTopicForMinor(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
+export function buildAffectiveMemoryInstruction(
+  memory: AffectiveMemoryPromptInput | string | undefined,
+  age?: number | null,
+  strictFilter = false
+): string {
+  if (!memory) return '';
+  const isMinor = shouldApplyMinorSafety(age, strictFilter);
+
+  if (typeof memory === 'string') {
+    const clean = sanitizeAffectiveMemoryText(memory, 260, isMinor);
+    if (!clean) return '';
+    return `Memória afetiva do tutor (use naturalmente só se fizer sentido, sem soar robótico): ${clean}.`;
+  }
+
+  const lines: string[] = [];
+  const topics = Array.isArray(memory.favoriteTopics)
+    ? memory.favoriteTopics
+        .map((t) => sanitizeAffectiveMemoryText(t, 48, isMinor))
+        .filter(Boolean)
+        .slice(0, 5)
+    : [];
+  if (topics.length > 0) {
+    lines.push(`assuntos favoritos: ${topics.join(', ')}`);
+  }
+
+  const milestones = Array.isArray(memory.recentMilestones)
+    ? memory.recentMilestones
+        .map((m) => sanitizeAffectiveMemoryText(m, 90, isMinor))
+        .filter(Boolean)
+        .slice(0, 4)
+    : [];
+  if (milestones.length > 0) {
+    lines.push(`conquistas recentes nas lições/jogos: ${milestones.join('; ')}`);
+  }
+
+  const timePref =
+    typeof memory.playTimePreference === 'string'
+      ? MEMORY_TIME_PREF_PT[memory.playTimePreference]
+      : '';
+  if (timePref) {
+    lines.push(timePref);
+  }
+
+  const roomName =
+    typeof memory.preferredRoom === 'string' && memory.preferredRoom !== 'living'
+      ? MEMORY_ROOM_NAMES_PT[memory.preferredRoom]
+      : '';
+  if (roomName) {
+    lines.push(`cômodo favorito da casa: ${roomName}`);
+  }
+
+  const lastSummary = sanitizeAffectiveMemoryText(
+    memory.lastConversationSummary,
+    140,
+    isMinor
+  );
+  if (lastSummary) {
+    lines.push(`último papo recente: "${lastSummary}"`);
+  }
+
+  if (lines.length === 0) return '';
+  return `Memória afetiva e conquistas reais do tutor (cite com carinho apenas quando combinar com o papo, celebrando avanços): ${lines.join(' | ')}.`;
+}
+
 // ---------- Audio MIME Normalization & Calibrated Transcription ----------
 
 export function normalizeAudioMimeType(rawMime?: string): string {
