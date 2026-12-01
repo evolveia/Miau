@@ -202,6 +202,26 @@ import {
 import type { ProgressReportFilter } from './modals/ProgressReportModal';
 import type { SmartReviewModalState } from './modals/SmartReviewModal';
 import { UserProfileModalController } from './modals/UserProfileModal';
+import { spotifyMusicService } from '../services/spotifyMusicService';
+import {
+  ALARM_CATEGORY_META,
+  agendaAlarmService,
+  buildFriendlyAlarmCareMessage,
+  type AgendaAlarmItem,
+  type AlarmCategory,
+} from '../services/agendaAlarmService';
+import {
+  bindSpotifyMusicModalEvents,
+  renderSpotifyMusicModalHtml,
+} from './modals/SpotifyMusicModal';
+import {
+  bindActiveAlarmOverlayEvents,
+  bindAgendaAlarmModalEvents,
+  createInitialAgendaFormDraft,
+  renderActiveAlarmOverlayHtml,
+  renderAgendaAlarmModalHtml,
+  type AgendaFormDraft,
+} from './modals/AgendaAlarmModal';
 
 const LOCAL_DEMO_KEY = 'miau_demo_profile_v1';
 const LOCAL_DEMO_MSGS_KEY = 'miau_demo_msgs_v1';
@@ -331,6 +351,12 @@ export class MiauAppUI {
   private pendingParentalUnlockMinutes = 30;
   private affectiveMemory: AffectiveMemoryProfile =
     createEmptyAffectiveMemory('guest');
+  private musicFormError = '';
+  private musicDraftInput = '';
+  private musicDraftLabel = '';
+  private agendaDraft: AgendaFormDraft = createInitialAgendaFormDraft();
+  private activeTriggeredAlarm: AgendaAlarmItem | null = null;
+  private agendaCheckTimer: number | null = null;
 
   constructor(
     container: HTMLElement,
@@ -357,6 +383,25 @@ export class MiauAppUI {
     });
     pushNotificationService.registerNotificationActionHandler((action) => {
       this.handleNotificationDeepLink(action);
+    });
+    spotifyMusicService.setDockCallbacks({
+      onOpenMusicSettings: () => {
+        if (this.screen !== 'game') return;
+        const cfg = spotifyMusicService.getConfig();
+        this.musicDraftInput = cfg.spotifyInput;
+        this.musicDraftLabel = cfg.spotifyLabel;
+        this.musicFormError = '';
+        this.activeModal = 'music';
+        this.render();
+      },
+      onStateChanged: () => {
+        if (
+          this.screen === 'game' &&
+          (this.activeModal === 'music' || this.activeModal === 'menu')
+        ) {
+          this.render();
+        }
+      },
     });
     document.addEventListener('visibilitychange', () => {
       if (this.screen !== 'game') return;
@@ -867,7 +912,7 @@ export class MiauAppUI {
             this.activeModal === 'profile' ||
             this.activeModal === 'learn' ||
             this.activeModal === 'parental' ||
-            this.activeModal === 'shop'
+            this.activeModal === 'customize'
           ) {
             this.render();
           }
@@ -936,6 +981,7 @@ export class MiauAppUI {
         this.parentalConfig = loadParentalControlConfig('guest');
         this.affectiveMemory = createEmptyAffectiveMemory('guest');
         this.learnPreviewLevel = null;
+        this.syncModularServicesOwner('guest');
         if (preloaderFinished) {
           this.screen = 'login';
           this.render();
@@ -943,6 +989,9 @@ export class MiauAppUI {
       }
       authResolved = true;
       const wasPreloader = this.screen === 'preloader';
+      if (user) {
+        this.syncModularServicesOwner(user.uid);
+      }
       if (user && wasPreloader) {
         this.maybeActivateFirstTimeOnboarding(user.uid);
       }
@@ -1027,6 +1076,79 @@ export class MiauAppUI {
         this.render();
       }
     }, 30000);
+
+    this.agendaCheckTimer = window.setInterval(() => {
+      this.checkDueAgendaAlarms();
+    }, 10000);
+  }
+
+  private getCurrentOwnerId(): string {
+    return this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'guest');
+  }
+
+  private syncModularServicesOwner(explicitOwnerId?: string): void {
+    const ownerId = explicitOwnerId || this.getCurrentOwnerId();
+    spotifyMusicService.setOwner(ownerId);
+    agendaAlarmService.setOwner(ownerId);
+  }
+
+  private checkDueAgendaAlarms(): void {
+    if (this.screen !== 'game' || this.activeTriggeredAlarm) return;
+    agendaAlarmService.setOwner(this.getCurrentOwnerId());
+    const due = agendaAlarmService.evaluateDueAlarm(new Date());
+    if (due) {
+      this.triggerAgendaAlarm(due);
+    }
+  }
+
+  private triggerAgendaAlarm(alarm: AgendaAlarmItem): void {
+    this.activeTriggeredAlarm = alarm;
+    const petName = (this.profile.petName || 'Miau').trim() || 'Miau';
+    const message = buildFriendlyAlarmCareMessage(alarm, petName);
+    const meta = ALARM_CATEGORY_META[alarm.category];
+
+    if (this.profile.soundEnabled && soundService.enabled) {
+      if (alarm.soundType === 'soft_tone') {
+        soundService.playAlarmTone();
+      } else if (alarm.soundType === 'meow') {
+        soundService.playMeow(1.08);
+      } else {
+        void miauSpeechService.speakPhrase('Miau!', message, {
+          withLeadingMeow: true,
+        });
+      }
+    }
+
+    if (
+      typeof Notification !== 'undefined' &&
+      Notification.permission === 'granted'
+    ) {
+      const title = `${meta.emoji} ${alarm.title} (${alarm.time})`;
+      if (typeof navigator !== 'undefined' && navigator.serviceWorker?.ready) {
+        void navigator.serviceWorker.ready
+          .then((reg) =>
+            reg.showNotification(title, {
+              body: message,
+              tag: `miau-agenda-${alarm.id}`,
+            })
+          )
+          .catch(() => {
+            try {
+              new Notification(title, { body: message });
+            } catch {
+              // Ignore browser notification errors
+            }
+          });
+      } else {
+        try {
+          new Notification(title, { body: message });
+        } catch {
+          // Ignore browser notification errors
+        }
+      }
+    }
+
+    this.render();
   }
 
   private getPeriodGreetingStorageKey(): string {
@@ -1803,6 +1925,7 @@ export class MiauAppUI {
       }
     });
     soundService.setEnabled(this.profile.soundEnabled);
+    this.syncModularServicesOwner('demo');
     const savedMsgs = localStorage.getItem(LOCAL_DEMO_MSGS_KEY);
     if (savedMsgs) {
       try {
@@ -3016,10 +3139,20 @@ export class MiauAppUI {
 
   public render(): void {
     if (this.screen === 'preloader') {
+      spotifyMusicService.setDockGameVisibility(false);
       this.renderPreloader();
     } else if (this.screen === 'login') {
+      spotifyMusicService.setDockGameVisibility(false);
       this.renderLogin();
     } else {
+      const musicContext =
+        this.activeMiniGame !== 'none' || this.activeModal === 'games'
+          ? 'games'
+          : this.activeModal === 'learn' || this.activeModal === 'smart_review'
+            ? 'learn'
+            : 'room';
+      spotifyMusicService.setActiveContext(musicContext);
+      spotifyMusicService.setDockGameVisibility(true);
       this.renderGame();
     }
   }
@@ -3390,6 +3523,16 @@ export class MiauAppUI {
               `
               : ''
           }
+          ${
+            this.activeTriggeredAlarm
+              ? renderActiveAlarmOverlayHtml({
+                  alarm: this.activeTriggeredAlarm,
+                  petName,
+                  avatarUrl: MIAU_AVATAR_URL,
+                  isNight,
+                })
+              : ''
+          }
         </div>
       </div>
     `;
@@ -3485,6 +3628,10 @@ export class MiauAppUI {
         this.screenPrefs.showSpeechAndChat,
         this.screenPrefs.showCoinsBadge,
       ].filter(Boolean).length;
+      const musicCfg = spotifyMusicService.getConfig();
+      const musicEff = spotifyMusicService.getEffectivePlayback();
+      const agendaSnap = agendaAlarmService.getSnapshot();
+      const activeAlarms = agendaSnap.alarms.filter((a) => a.enabled);
       body = renderMenuModalHtml({
         accountLabel:
           this.firebaseUser?.displayName ||
@@ -3499,6 +3646,24 @@ export class MiauAppUI {
             .length,
           totalCount: dailyMissionsSnap.missions.length,
           currentStreak: dailyMissionsSnap.currentStreak,
+        },
+        musicSummary: {
+          isPlaying: musicEff.shouldPlay,
+          label: musicCfg.spotifyLabel || 'Spotify e Ambiente Miau',
+          statusLabel: musicEff.shouldPlay
+            ? 'Tocando'
+            : musicCfg.isMuted
+              ? 'Silenciada'
+              : musicCfg.isPlaying
+                ? musicEff.label
+                : 'Configurar',
+        },
+        agendaSummary: {
+          activeCount: activeAlarms.length,
+          nextAlarmLabel:
+            activeAlarms.length > 0
+              ? `Próximo: ${activeAlarms[0].time} • ${activeAlarms[0].title}`
+              : undefined,
         },
         visibleHudCount,
       });
@@ -3575,6 +3740,34 @@ export class MiauAppUI {
           webPushActive: pushNotificationService.hasActiveWebPushSubscription(),
         },
         pushTestPreview: this.pushTestPreview,
+      });
+    } else if (this.activeModal === 'music') {
+      const musicCfg = spotifyMusicService.getConfig();
+      if (!this.musicDraftInput) {
+        this.musicDraftInput = musicCfg.spotifyInput;
+        this.musicDraftLabel = musicCfg.spotifyLabel;
+      }
+      body = renderSpotifyMusicModalHtml({
+        config: musicCfg,
+        effective: spotifyMusicService.getEffectivePlayback(),
+        sfxVolume: soundService.getSfxVolume(),
+        soundEnabled: this.profile.soundEnabled,
+        formError: this.musicFormError,
+        draftSpotifyInput: this.musicDraftInput,
+        draftLabel: this.musicDraftLabel,
+      });
+    } else if (this.activeModal === 'agenda') {
+      const snap = agendaAlarmService.getSnapshot();
+      const notifSupported = typeof Notification !== 'undefined';
+      const notifPerm = notifSupported ? Notification.permission : 'unsupported';
+      body = renderAgendaAlarmModalHtml({
+        alarms: snap.alarms,
+        completionLogs: snap.completionLogs,
+        draft: this.agendaDraft,
+        notificationSupported: notifSupported,
+        notificationPermission: notifPerm,
+        soundEnabled: this.profile.soundEnabled,
+        petName: this.profile.petName,
       });
     } else if (this.activeModal === 'support') {
       body = renderSupportModalHtml(
@@ -4909,6 +5102,247 @@ export class MiauAppUI {
       });
 
     this.root
+      .querySelector('#btn-menu-music')
+      ?.addEventListener('click', () => {
+        const cfg = spotifyMusicService.getConfig();
+        this.musicDraftInput = cfg.spotifyInput;
+        this.musicDraftLabel = cfg.spotifyLabel;
+        this.musicFormError = '';
+        this.activeModal = 'music';
+        this.render();
+      });
+
+    this.root
+      .querySelector('#btn-menu-agenda')
+      ?.addEventListener('click', () => {
+        this.agendaDraft = createInitialAgendaFormDraft();
+        this.activeModal = 'agenda';
+        this.render();
+      });
+
+    if (this.activeModal === 'music') {
+      bindSpotifyMusicModalEvents(this.root, {
+        onBackToMenu: () => {
+          this.activeModal = 'menu';
+          this.render();
+        },
+        onTogglePlayPause: () => {
+          spotifyMusicService.togglePlayPause();
+          this.render();
+        },
+        onToggleMusicMute: () => {
+          spotifyMusicService.toggleMusicMute();
+          this.render();
+        },
+        onSetSourceMode: (mode) => {
+          spotifyMusicService.setSourceMode(mode);
+          this.musicFormError = '';
+          this.render();
+        },
+        onSelectPreset: (presetId) => {
+          const cfg = spotifyMusicService.selectPreset(presetId);
+          this.musicDraftInput = cfg.spotifyInput;
+          this.musicDraftLabel = cfg.spotifyLabel;
+          this.musicFormError = '';
+          this.showToast(`Preset "${cfg.spotifyLabel}" selecionado!`);
+          this.render();
+        },
+        onSubmitSpotifyUrl: (urlOrUri, customLabel) => {
+          this.musicDraftInput = urlOrUri;
+          this.musicDraftLabel = customLabel;
+          const res = spotifyMusicService.setCustomSpotifyResource(
+            urlOrUri,
+            customLabel
+          );
+          if (!res.ok) {
+            this.musicFormError = res.error || 'Link do Spotify inválido.';
+            this.render();
+            return;
+          }
+          this.musicFormError = '';
+          this.musicDraftInput = res.config.spotifyInput;
+          this.musicDraftLabel = res.config.spotifyLabel;
+          this.showToast('Spotify conectado! Mini-player disponível na tela.');
+          this.render();
+        },
+        onSetAmbientMood: (mood) => {
+          spotifyMusicService.setAmbientMood(mood);
+          this.render();
+        },
+        onToggleContextRule: (target) => {
+          const cfg = spotifyMusicService.getConfig();
+          const current = target === 'games' ? cfg.playInGames : cfg.playInLearn;
+          spotifyMusicService.setContextRule(target, !current);
+          this.render();
+        },
+        onChangeMusicVolume: (volume) => {
+          spotifyMusicService.setMusicVolume(volume);
+        },
+        onChangeSfxVolume: (volume) => {
+          soundService.setSfxVolume(volume);
+        },
+        onTestMiauSfx: () => {
+          if (!this.profile.soundEnabled || !soundService.enabled) {
+            this.showToast('Voz e efeitos do Miau estão no mudo.');
+            return;
+          }
+          soundService.unlockAudio();
+          soundService.playMeow(1.05);
+        },
+        onToggleMiniPlayerVisible: () => {
+          const cfg = spotifyMusicService.getConfig();
+          spotifyMusicService.setMiniPlayerVisible(!cfg.miniPlayerVisible);
+          this.render();
+        },
+        onToggleMiniPlayerExpanded: () => {
+          const cfg = spotifyMusicService.getConfig();
+          spotifyMusicService.setMiniPlayerExpanded(!cfg.miniPlayerExpanded);
+          this.render();
+        },
+        onToggleGlobalMiauSound: () => {
+          this.toggleSoundMute();
+          this.render();
+        },
+      });
+    }
+
+    if (this.activeModal === 'agenda') {
+      bindAgendaAlarmModalEvents(this.root, this.agendaDraft, {
+        onBackToMenu: () => {
+          this.activeModal = 'menu';
+          this.render();
+        },
+        onRequestNotificationPermission: async () => {
+          if (typeof Notification === 'undefined') return;
+          try {
+            const perm = await Notification.requestPermission();
+            if (perm === 'granted') {
+              this.showToast('Notificações ativadas para seus alarmes!');
+            } else {
+              this.showToast('Permissão de notificação não concedida.');
+            }
+          } catch {
+            this.showToast('Não foi possível solicitar permissão agora.');
+          }
+          this.render();
+        },
+        onSelectCategoryTemplate: (category: AlarmCategory) => {
+          const meta = ALARM_CATEGORY_META[category];
+          this.agendaDraft = {
+            ...this.agendaDraft,
+            editingId: null,
+            category,
+            title: meta.defaultTitle,
+            time: meta.defaultTime,
+            error: '',
+          };
+          this.render();
+        },
+        onSubmitAlarm: (payload) => {
+          const res = agendaAlarmService.upsertAlarm({
+            id: payload.editingId || undefined,
+            title: payload.title,
+            category: payload.category,
+            time: payload.time,
+            repeatMode: payload.repeatMode,
+            weekdays: payload.weekdays,
+            soundType: payload.soundType,
+            enabled: payload.enabled,
+          });
+          if (!res.ok) {
+            this.agendaDraft = {
+              ...this.agendaDraft,
+              ...payload,
+              error: res.error || 'Revise os campos do alarme.',
+            };
+            this.render();
+            return;
+          }
+          this.agendaDraft = createInitialAgendaFormDraft();
+          this.showToast(
+            payload.editingId
+              ? 'Lembrete atualizado na agenda!'
+              : 'Lembrete adicionado à agenda!'
+          );
+          this.render();
+        },
+        onCancelEdit: () => {
+          this.agendaDraft = createInitialAgendaFormDraft();
+          this.render();
+        },
+        onToggleAlarm: (id) => {
+          const toggled = agendaAlarmService.toggleAlarmEnabled(id);
+          if (toggled) {
+            this.showToast(
+              toggled.enabled ? 'Alarme ativado!' : 'Alarme pausado.'
+            );
+          }
+          this.render();
+        },
+        onEditAlarm: (id) => {
+          const item = agendaAlarmService.getAlarmById(id);
+          if (!item) return;
+          this.agendaDraft = {
+            editingId: item.id,
+            title: item.title,
+            category: item.category,
+            time: item.time,
+            repeatMode: item.repeatMode,
+            weekdays: [...item.weekdays],
+            soundType: item.soundType,
+            enabled: item.enabled,
+            error: '',
+          };
+          this.render();
+        },
+        onDeleteAlarm: (id) => {
+          agendaAlarmService.deleteAlarm(id);
+          if (this.agendaDraft.editingId === id) {
+            this.agendaDraft = createInitialAgendaFormDraft();
+          }
+          this.showToast('Alarme removido.');
+          this.render();
+        },
+        onTestAlarm: (id) => {
+          const item = agendaAlarmService.getAlarmById(id);
+          if (!item) return;
+          this.triggerAgendaAlarm(item);
+        },
+        onDraftChange: (partial) => {
+          const shouldRerender =
+            partial.category !== undefined ||
+            partial.repeatMode !== undefined ||
+            partial.weekdays !== undefined ||
+            partial.soundType !== undefined;
+          this.agendaDraft = { ...this.agendaDraft, ...partial };
+          if (shouldRerender) {
+            this.render();
+          }
+        },
+      });
+    }
+
+    if (this.activeTriggeredAlarm) {
+      const triggered = this.activeTriggeredAlarm;
+      bindActiveAlarmOverlayEvents(this.root, {
+        onComplete: () => {
+          const { log } = agendaAlarmService.completeAlarm(triggered.id);
+          this.activeTriggeredAlarm = null;
+          miauSpeechService.cancel();
+          this.showToast(log?.actionLabel || 'Lembrete concluído!');
+          this.render();
+        },
+        onSnooze: (minutes) => {
+          agendaAlarmService.snoozeAlarm(triggered.id, minutes);
+          this.activeTriggeredAlarm = null;
+          miauSpeechService.cancel();
+          this.showToast(`Alarme adiado por ${minutes} minutos!`);
+          this.render();
+        },
+      });
+    }
+
+    this.root
       .querySelector('#btn-open-settings')
       ?.addEventListener('click', () => {
         this.activeModal = 'settings';
@@ -5379,6 +5813,10 @@ export class MiauAppUI {
       this.liveSession = null;
       this.previewEquipped = null;
       this.activeModal = 'none';
+      this.activeTriggeredAlarm = null;
+      spotifyMusicService.setPlaying(false);
+      spotifyMusicService.setDockGameVisibility(false);
+      this.syncModularServicesOwner('guest');
       this.isDemoSession = false;
       this.alertedLowNeeds.clear();
       this.lastNeedAlertAt = 0;

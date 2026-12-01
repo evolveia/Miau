@@ -1,5 +1,7 @@
-import RAPIER from '@dimforge/rapier3d-simd-compat';
+import type * as RAPIERType from '@dimforge/rapier3d-simd-compat';
 import * as THREE from 'three';
+
+type RapierModule = typeof RAPIERType;
 
 export interface BallPhysicsStepResult {
   x: number;
@@ -27,14 +29,27 @@ const DEFAULT_BALL_RADIUS = 0.056;
 const DEFAULT_MAX_RUG_RADIUS = 0.86;
 const DEFAULT_RESTITUTION = 0.76;
 
-let rapierInitPromise: Promise<void> | null = null;
+const _kinematicEuler = new THREE.Euler();
+const _kinematicDq = new THREE.Quaternion();
 
-async function ensureRapierInitialized(): Promise<void> {
+let rapierModule: RapierModule | null = null;
+let rapierInitPromise: Promise<RapierModule> | null = null;
+
+async function ensureRapierInitialized(): Promise<RapierModule> {
+  if (rapierModule) return rapierModule;
   if (!rapierInitPromise) {
-    rapierInitPromise = RAPIER.init().catch((err) => {
-      rapierInitPromise = null;
-      throw err;
-    });
+    rapierInitPromise = import('@dimforge/rapier3d-simd-compat')
+      .then(async (mod) => {
+        const RAPIER = ((mod as unknown as { default?: RapierModule }).default ??
+          mod) as RapierModule;
+        await RAPIER.init();
+        rapierModule = RAPIER;
+        return RAPIER;
+      })
+      .catch((err) => {
+        rapierInitPromise = null;
+        throw err;
+      });
   }
   return rapierInitPromise;
 }
@@ -50,8 +65,8 @@ export class BallPhysics3D {
   private readonly maxRugRadius: number;
   private readonly restitution: number;
 
-  private world: RAPIER.World | null = null;
-  private ballBody: RAPIER.RigidBody | null = null;
+  private world: RAPIERType.World | null = null;
+  private ballBody: RAPIERType.RigidBody | null = null;
   private initialized = false;
   private disposed = false;
 
@@ -81,7 +96,7 @@ export class BallPhysics3D {
     if (this.initialized && this.world && this.ballBody) return true;
 
     try {
-      await ensureRapierInitialized();
+      const RAPIER = await ensureRapierInitialized();
       if (this.disposed) return false;
 
       const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
@@ -99,7 +114,7 @@ export class BallPhysics3D {
       world.createCollider(floorCollider);
 
       // Dynamic sphere body for the bouncing ball
-      const bodyDesc = RAPIER.RigidBodyDesc.dynamic()
+      const bodyDesc = rapierModule!.RigidBodyDesc.dynamic()
         .setTranslation(
           this.pos.x,
           Math.max(this.restingCenterY, this.pos.y),
@@ -115,7 +130,7 @@ export class BallPhysics3D {
         false
       );
 
-      const ballCollider = RAPIER.ColliderDesc.ball(this.ballRadius)
+      const ballCollider = rapierModule!.ColliderDesc.ball(this.ballRadius)
         .setRestitution(this.restitution)
         .setFriction(0.45)
         .setDensity(1.2);
@@ -340,13 +355,12 @@ export class BallPhysics3D {
         }
       }
 
-      // Spin quaternion smoothly
+      // Spin quaternion smoothly (zero GC allocations)
       const spinX = this.vel.z * safeDt * 12;
       const spinZ = -this.vel.x * safeDt * 12;
-      const dq = new THREE.Quaternion().setFromEuler(
-        new THREE.Euler(spinX, 0, spinZ)
-      );
-      this.quat.premultiply(dq).normalize();
+      _kinematicEuler.set(spinX, 0, spinZ);
+      _kinematicDq.setFromEuler(_kinematicEuler);
+      this.quat.premultiply(_kinematicDq).normalize();
 
       if (
         this.pos.y <= this.restingCenterY + 0.002 &&

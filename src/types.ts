@@ -44,6 +44,8 @@ export type ActiveModal =
   | 'support'
   | 'ar'
   | 'settings'
+  | 'music'
+  | 'agenda'
   | 'legal';
 
 export type SchoolingLevel =

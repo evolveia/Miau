@@ -20,6 +20,15 @@ export interface MenuModalRenderParams {
     totalCount: number;
     currentStreak: number;
   };
+  musicSummary?: {
+    isPlaying: boolean;
+    label: string;
+    statusLabel: string;
+  };
+  agendaSummary?: {
+    activeCount: number;
+    nextAlarmLabel?: string;
+  };
 }
 
 export function renderMenuModalHtml(params: MenuModalRenderParams): string {
@@ -148,6 +157,44 @@ export function renderMenuModalHtml(params: MenuModalRenderParams): string {
           <div class="text-[11px] font-semibold text-amber-700/85">Medalhas e metas desbloqueadas</div>
         </div>
         <span class="text-xs font-extrabold bg-amber-200/80 px-2.5 py-0.5 rounded-full shrink-0">${params.unlockedCount}/${ACHIEVEMENTS.length}</span>
+      </button>
+
+      <button id="btn-menu-music" class="w-full py-2.5 px-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-950 font-bold text-sm flex items-center gap-3 text-left hover:bg-emerald-100/70 transition">
+        <span class="w-9 h-9 rounded-xl bg-emerald-200/80 flex items-center justify-center text-lg shrink-0">🎵</span>
+        <div class="flex-1 min-w-0 text-left">
+          <div class="font-bold leading-tight">Música / Spotify</div>
+          <div class="text-[11px] font-semibold text-emerald-800/85 truncate">
+            ${
+              params.musicSummary?.label
+                ? escapeHtml(params.musicSummary.label)
+                : 'Spotify, presets e música ambiente'
+            }
+          </div>
+        </div>
+        <span class="text-[11px] font-extrabold bg-emerald-200/80 px-2.5 py-0.5 rounded-full shrink-0">${
+          params.musicSummary
+            ? escapeHtml(params.musicSummary.statusLabel)
+            : 'Configurar'
+        }</span>
+      </button>
+
+      <button id="btn-menu-agenda" class="w-full py-2.5 px-3 rounded-2xl bg-amber-50 border border-amber-200 text-amber-950 font-bold text-sm flex items-center gap-3 text-left hover:bg-amber-100/70 transition">
+        <span class="w-9 h-9 rounded-xl bg-amber-200/80 flex items-center justify-center text-lg shrink-0">⏰</span>
+        <div class="flex-1 min-w-0 text-left">
+          <div class="font-bold leading-tight">Agenda e Despertador</div>
+          <div class="text-[11px] font-semibold text-amber-800/85 truncate">
+            ${
+              params.agendaSummary?.nextAlarmLabel
+                ? escapeHtml(params.agendaSummary.nextAlarmLabel)
+                : 'Acordar, remédios, estudo e lembretes'
+            }
+          </div>
+        </div>
+        <span class="text-[11px] font-extrabold bg-amber-200/80 px-2.5 py-0.5 rounded-full shrink-0">${
+          params.agendaSummary && params.agendaSummary.activeCount > 0
+            ? `${params.agendaSummary.activeCount} ativo${params.agendaSummary.activeCount === 1 ? '' : 's'}`
+            : 'Novo'
+        }</span>
       </button>
 
       <button id="btn-open-settings" class="w-full py-2.5 px-3 rounded-2xl bg-white/90 border border-purple-200 text-[#3b1f6e] font-bold text-sm flex items-center gap-3 text-left hover:bg-purple-50 transition">

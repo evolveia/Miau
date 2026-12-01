@@ -5,9 +5,9 @@ import { hapticService } from '../services/hapticService';
 import { soundService } from '../services/soundService';
 import type { EquippedItems, PetStats } from '../types';
 import {
-  buildNewThemedEnvironments3D,
+  createLazyNewThemedEnvironments3D,
   THEME_VISUAL_CONFIGS,
-  type ThemedEnvironmentsBuildResult,
+  type LazyThemedEnvironmentsController,
 } from './ThemedEnvironments3D';
 import { BallPhysics3D } from './ballPhysics3D';
 import {
@@ -149,8 +149,12 @@ export class MiauXRScene extends xb.Script {
 
   // Environments & Lighting
   private envGroups: Record<string, THREE.Group> = {};
-  private newEnvs?: ThemedEnvironmentsBuildResult;
+  private newEnvs?: LazyThemedEnvironmentsController;
   private activeBackgroundId = 'bg_lilac';
+  private sceneInitialized = false;
+  private disposed = false;
+  private pmremTimer: number | null = null;
+  private rapierTimer: number | null = null;
   private hemiLight?: THREE.HemisphereLight;
   private keyLight?: THREE.DirectionalLight;
   private rimLight?: THREE.DirectionalLight;
@@ -289,21 +293,7 @@ export class MiauXRScene extends xb.Script {
   }
 
   init(): void {
-    // Studio environment reflection for crisp metallic crowns, bells & glossy ball
-    const renderer = xb.core.renderer as unknown as
-      | THREE.WebGLRenderer
-      | undefined;
-    const mainScene = xb.core.scene;
-    if (renderer && mainScene && !mainScene.environment) {
-      try {
-        const pmrem = new THREE.PMREMGenerator(renderer);
-        this.envTexture = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-        mainScene.environment = this.envTexture;
-        pmrem.dispose();
-      } catch {
-        // Ignore if software renderer doesn't support PMREM
-      }
-    }
+    this.disposed = false;
 
     this.hemiLight = new THREE.HemisphereLight(0xfef9ff, 0x6d4ea3, 2.5);
     this.add(this.hemiLight);
@@ -318,15 +308,48 @@ export class MiauXRScene extends xb.Script {
     this.add(this.stageRoot);
 
     this.buildCozyRoomStage();
-    this.buildThemedEnvironments();
+    this.newEnvs = createLazyNewThemedEnvironments3D();
     this.buildMiau3D();
     this.buildInteractiveProps();
     this.buildTapRing();
     this.buildSpatialCard();
+    this.sceneInitialized = true;
     this.applyBackgroundTheme(this.activeBackgroundId);
     this.bindTouchNavigation();
     this.resetCameraView();
-    void this.ballPhysics.init();
+
+    // Defer studio PMREM baking and Rapier WASM init until after first 3D frame renders
+    requestAnimationFrame(() => {
+      if (this.disposed) return;
+      this.pmremTimer = window.setTimeout(() => {
+        if (this.disposed) return;
+        const renderer = xb.core.renderer as unknown as
+          | THREE.WebGLRenderer
+          | undefined;
+        const mainScene = xb.core.scene;
+        if (renderer && mainScene && !mainScene.environment) {
+          let roomEnv: RoomEnvironment | null = null;
+          let pmrem: THREE.PMREMGenerator | null = null;
+          try {
+            pmrem = new THREE.PMREMGenerator(renderer);
+            roomEnv = new RoomEnvironment();
+            this.envTexture = pmrem.fromScene(roomEnv, 0.04).texture;
+            mainScene.environment = this.envTexture;
+          } catch {
+            // Ignore if software renderer doesn't support PMREM
+          } finally {
+            roomEnv?.dispose();
+            pmrem?.dispose();
+          }
+        }
+      }, 90);
+
+      this.rapierTimer = window.setTimeout(() => {
+        if (!this.disposed) {
+          void this.ballPhysics.init();
+        }
+      }, 180);
+    });
   }
 
   private buildCozyRoomStage(): void {
@@ -417,83 +440,88 @@ export class MiauXRScene extends xb.Script {
     this.interactiveRoots.push(this.rugMesh, this.bedProp);
   }
 
-  private buildThemedEnvironments(): void {
-    // 1. Lilac Room
-    const lilacEnv = new THREE.Group();
-    const lilMat = new THREE.MeshStandardMaterial({
-      color: 0xe9d5ff,
-      emissive: 0xc084fc,
-      emissiveIntensity: 0.22,
-      roughness: 0.4,
-    });
-    for (let i = 0; i < 6; i++) {
-      const star = new THREE.Mesh(
-        new THREE.OctahedronGeometry(0.04, 0),
-        lilMat
-      );
-      const angle = (i / 6) * Math.PI * 2;
-      star.position.set(
-        Math.cos(angle) * 0.96,
-        0.55 + (i % 2) * 0.28,
-        Math.sin(angle) * 0.48 - 0.35
-      );
-      lilacEnv.add(star);
-    }
-    this.envGroups['bg_lilac'] = lilacEnv;
-    this.stageRoot.add(lilacEnv);
+  private ensureThemeBuilt(bgId: string): void {
+    if (this.envGroups[bgId]) return;
 
-    // 2. Noite Estrelada
-    const nightEnv = new THREE.Group();
-    const moonMat = new THREE.MeshStandardMaterial({
-      color: 0xfef08a,
-      emissive: 0xfde047,
-      emissiveIntensity: 0.85,
-      roughness: 0.35,
-    });
-    const moonGroup = new THREE.Group();
-    moonGroup.position.set(0.68, 1.18, -0.58);
-    const moonDisc = new THREE.Mesh(
-      new THREE.SphereGeometry(0.16, 24, 24),
-      moonMat
-    );
-    moonDisc.scale.set(1, 1, 0.45);
-    const moonHalo = new THREE.Mesh(
-      new THREE.RingGeometry(0.19, 0.25, 32),
-      new THREE.MeshBasicMaterial({
+    if (bgId === 'bg_lilac') {
+      const lilacEnv = new THREE.Group();
+      const lilMat = new THREE.MeshStandardMaterial({
+        color: 0xe9d5ff,
+        emissive: 0xc084fc,
+        emissiveIntensity: 0.22,
+        roughness: 0.4,
+      });
+      const lilStarGeo = new THREE.OctahedronGeometry(0.04, 0);
+      for (let i = 0; i < 6; i++) {
+        const star = new THREE.Mesh(lilStarGeo, lilMat);
+        const angle = (i / 6) * Math.PI * 2;
+        star.position.set(
+          Math.cos(angle) * 0.96,
+          0.55 + (i % 2) * 0.28,
+          Math.sin(angle) * 0.48 - 0.35
+        );
+        lilacEnv.add(star);
+      }
+      this.envGroups['bg_lilac'] = lilacEnv;
+      this.stageRoot.add(lilacEnv);
+      return;
+    }
+
+    if (bgId === 'bg_night') {
+      const nightEnv = new THREE.Group();
+      const moonMat = new THREE.MeshStandardMaterial({
         color: 0xfef08a,
-        transparent: true,
-        opacity: 0.35,
-        side: THREE.DoubleSide,
-      })
-    );
-    moonGroup.add(moonDisc, moonHalo);
-    nightEnv.add(moonGroup);
-
-    const starMat = new THREE.MeshStandardMaterial({
-      color: 0xfef9c3,
-      emissive: 0xfef08a,
-      emissiveIntensity: 0.9,
-      roughness: 0.2,
-    });
-    const starGeo = new THREE.OctahedronGeometry(0.028, 0);
-    for (let i = 0; i < 28; i++) {
-      const star = new THREE.Mesh(starGeo, starMat);
-      const a = (i / 28) * Math.PI * 1.6 - Math.PI * 0.8;
-      const r = 0.88 + (i % 4) * 0.18;
-      star.position.set(
-        Math.sin(a) * r,
-        0.52 + ((i * 37) % 10) * 0.09,
-        -Math.cos(a) * 0.65 - 0.22
+        emissive: 0xfde047,
+        emissiveIntensity: 0.85,
+        roughness: 0.35,
+      });
+      const moonGroup = new THREE.Group();
+      moonGroup.position.set(0.68, 1.18, -0.58);
+      const moonDisc = new THREE.Mesh(
+        new THREE.SphereGeometry(0.16, 24, 24),
+        moonMat
       );
-      star.userData.phase = i * 0.7;
-      nightEnv.add(star);
-      this.starMeshes.push(star);
-    }
-    this.envGroups['bg_night'] = nightEnv;
-    this.stageRoot.add(nightEnv);
+      moonDisc.scale.set(1, 1, 0.45);
+      const moonHalo = new THREE.Mesh(
+        new THREE.RingGeometry(0.19, 0.25, 32),
+        new THREE.MeshBasicMaterial({
+          color: 0xfef08a,
+          transparent: true,
+          opacity: 0.35,
+          side: THREE.DoubleSide,
+        })
+      );
+      moonGroup.add(moonDisc, moonHalo);
+      nightEnv.add(moonGroup);
 
-    // 3. Dia Ensolarado (Grass + Tree + Clouds + Sun)
-    const sunnyEnv = new THREE.Group();
+      const starMat = new THREE.MeshStandardMaterial({
+        color: 0xfef9c3,
+        emissive: 0xfef08a,
+        emissiveIntensity: 0.9,
+        roughness: 0.2,
+      });
+      const starGeo = new THREE.OctahedronGeometry(0.028, 0);
+      for (let i = 0; i < 28; i++) {
+        const star = new THREE.Mesh(starGeo, starMat);
+        const a = (i / 28) * Math.PI * 1.6 - Math.PI * 0.8;
+        const r = 0.88 + (i % 4) * 0.18;
+        star.position.set(
+          Math.sin(a) * r,
+          0.52 + ((i * 37) % 10) * 0.09,
+          -Math.cos(a) * 0.65 - 0.22
+        );
+        star.userData.phase = i * 0.7;
+        nightEnv.add(star);
+        this.starMeshes.push(star);
+      }
+      this.envGroups['bg_night'] = nightEnv;
+      this.stageRoot.add(nightEnv);
+      return;
+    }
+
+    if (bgId === 'bg_sunny') {
+      // 3. Dia Ensolarado (Grass + Tree + Clouds + Sun)
+      const sunnyEnv = new THREE.Group();
     const grassMat = new THREE.MeshStandardMaterial({
       color: 0x22c55e,
       roughness: 0.85,
@@ -616,107 +644,120 @@ export class MiauXRScene extends xb.Script {
       this.cloudGroups.push(cloud);
     });
 
-    this.envGroups['bg_sunny'] = sunnyEnv;
-    this.stageRoot.add(sunnyEnv);
+      this.envGroups['bg_sunny'] = sunnyEnv;
+      this.stageRoot.add(sunnyEnv);
+      return;
+    }
 
-    // 4. Tarde Pêssego
-    const peachEnv = new THREE.Group();
-    const sunsetOrb = new THREE.Mesh(
-      new THREE.SphereGeometry(0.17, 24, 24),
-      new THREE.MeshStandardMaterial({
-        color: 0xfb923c,
-        emissive: 0xfdba74,
-        emissiveIntensity: 0.65,
-      })
-    );
-    sunsetOrb.position.set(0.62, 1.1, -0.6);
-    peachEnv.add(sunsetOrb);
-    this.envGroups['bg_peach'] = peachEnv;
-    this.stageRoot.add(peachEnv);
-
-    // 5. Jardim de Flores Pastel
-    const gardenEnv = new THREE.Group();
-    const gardenMeadow = new THREE.Mesh(
-      new THREE.CylinderGeometry(1.18, 1.22, 0.026, 48),
-      new THREE.MeshStandardMaterial({ color: 0x86efac, roughness: 0.85 })
-    );
-    gardenMeadow.position.y = 0.013;
-    gardenMeadow.userData.miauAction = 'floor';
-    gardenEnv.add(gardenMeadow);
-    this.interactiveRoots.push(gardenMeadow);
-    const petalColors = [0xf9a8d4, 0xc084fc, 0xfde047, 0xfdba74];
-    for (let i = 0; i < 10; i++) {
-      const a = (i / 10) * Math.PI * 2;
-      const r = 0.86 + (i % 2) * 0.14;
-      const flower = new THREE.Mesh(
-        new THREE.SphereGeometry(0.042, 12, 12),
+    if (bgId === 'bg_peach') {
+      const peachEnv = new THREE.Group();
+      const sunsetOrb = new THREE.Mesh(
+        new THREE.SphereGeometry(0.17, 24, 24),
         new THREE.MeshStandardMaterial({
-          color: petalColors[i % petalColors.length],
-          roughness: 0.45,
+          color: 0xfb923c,
+          emissive: 0xfdba74,
+          emissiveIntensity: 0.65,
         })
       );
-      flower.position.set(Math.cos(a) * r, 0.06, Math.sin(a) * r);
-      gardenEnv.add(flower);
+      sunsetOrb.position.set(0.62, 1.1, -0.6);
+      peachEnv.add(sunsetOrb);
+      this.envGroups['bg_peach'] = peachEnv;
+      this.stageRoot.add(peachEnv);
+      return;
     }
-    this.envGroups['bg_pastel_garden'] = gardenEnv;
-    this.stageRoot.add(gardenEnv);
 
-    // 6. Estação Espacial / Nebulosa
-    const spaceEnv = new THREE.Group();
-    const planet = new THREE.Mesh(
-      new THREE.SphereGeometry(0.18, 24, 24),
-      new THREE.MeshStandardMaterial({
-        color: 0xa78bfa,
-        emissive: 0x4c1d95,
-        emissiveIntensity: 0.45,
-        roughness: 0.4,
-      })
-    );
-    planet.position.set(0.68, 1.15, -0.62);
-    const planetRing = new THREE.Mesh(
-      new THREE.TorusGeometry(0.28, 0.02, 8, 36),
-      new THREE.MeshStandardMaterial({
-        color: 0xfde68a,
-        emissive: 0xfacc15,
-        emissiveIntensity: 0.35,
-      })
-    );
-    planetRing.rotation.x = 1.2;
-    planetRing.rotation.y = 0.35;
-    planet.add(planetRing);
-    spaceEnv.add(planet);
-
-    const spaceStarMat = new THREE.MeshStandardMaterial({
-      color: 0xe0f2fe,
-      emissive: 0x38bdf8,
-      emissiveIntensity: 0.85,
-    });
-    for (let i = 0; i < 18; i++) {
-      const a = (i / 18) * Math.PI * 1.8 - Math.PI * 0.9;
-      const s = new THREE.Mesh(starGeo, spaceStarMat);
-      s.position.set(
-        Math.sin(a) * (0.95 + (i % 3) * 0.14),
-        0.48 + ((i * 29) % 10) * 0.09,
-        -Math.cos(a) * 0.65 - 0.25
+    if (bgId === 'bg_pastel_garden') {
+      const gardenEnv = new THREE.Group();
+      const gardenMeadow = new THREE.Mesh(
+        new THREE.CylinderGeometry(1.18, 1.22, 0.026, 48),
+        new THREE.MeshStandardMaterial({ color: 0x86efac, roughness: 0.85 })
       );
-      spaceEnv.add(s);
+      gardenMeadow.position.y = 0.013;
+      gardenMeadow.userData.miauAction = 'floor';
+      gardenEnv.add(gardenMeadow);
+      this.interactiveRoots.push(gardenMeadow);
+      const petalColors = [0xf9a8d4, 0xc084fc, 0xfde047, 0xfdba74];
+      const flowerGeo = new THREE.SphereGeometry(0.042, 12, 12);
+      for (let i = 0; i < 10; i++) {
+        const a = (i / 10) * Math.PI * 2;
+        const r = 0.86 + (i % 2) * 0.14;
+        const flower = new THREE.Mesh(
+          flowerGeo,
+          new THREE.MeshStandardMaterial({
+            color: petalColors[i % petalColors.length],
+            roughness: 0.45,
+          })
+        );
+        flower.position.set(Math.cos(a) * r, 0.06, Math.sin(a) * r);
+        gardenEnv.add(flower);
+      }
+      this.envGroups['bg_pastel_garden'] = gardenEnv;
+      this.stageRoot.add(gardenEnv);
+      return;
     }
-    this.envGroups['bg_space'] = spaceEnv;
-    this.stageRoot.add(spaceEnv);
 
-    // 7–14. New Themed Worlds (Jurassic, Hogwarts, Cyberpunk, City, Marvel, DC, Halloween, Natal)
-    this.newEnvs = buildNewThemedEnvironments3D();
-    Object.entries(this.newEnvs.groups).forEach(([id, group]) => {
-      this.envGroups[id] = group;
-      this.stageRoot.add(group);
-    });
-    for (const floorMesh of this.newEnvs.floorMeshes) {
-      this.interactiveRoots.push(floorMesh);
+    if (bgId === 'bg_space') {
+      const spaceEnv = new THREE.Group();
+      const planet = new THREE.Mesh(
+        new THREE.SphereGeometry(0.18, 24, 24),
+        new THREE.MeshStandardMaterial({
+          color: 0xa78bfa,
+          emissive: 0x4c1d95,
+          emissiveIntensity: 0.45,
+          roughness: 0.4,
+        })
+      );
+      planet.position.set(0.68, 1.15, -0.62);
+      const planetRing = new THREE.Mesh(
+        new THREE.TorusGeometry(0.28, 0.02, 8, 36),
+        new THREE.MeshStandardMaterial({
+          color: 0xfde68a,
+          emissive: 0xfacc15,
+          emissiveIntensity: 0.35,
+        })
+      );
+      planetRing.rotation.x = 1.2;
+      planetRing.rotation.y = 0.35;
+      planet.add(planetRing);
+      spaceEnv.add(planet);
+
+      const spaceStarGeo = new THREE.OctahedronGeometry(0.028, 0);
+      const spaceStarMat = new THREE.MeshStandardMaterial({
+        color: 0xe0f2fe,
+        emissive: 0x38bdf8,
+        emissiveIntensity: 0.85,
+      });
+      for (let i = 0; i < 18; i++) {
+        const a = (i / 18) * Math.PI * 1.8 - Math.PI * 0.9;
+        const s = new THREE.Mesh(spaceStarGeo, spaceStarMat);
+        s.position.set(
+          Math.sin(a) * (0.95 + (i % 3) * 0.14),
+          0.48 + ((i * 29) % 10) * 0.09,
+          -Math.cos(a) * 0.65 - 0.25
+        );
+        spaceEnv.add(s);
+      }
+      this.envGroups['bg_space'] = spaceEnv;
+      this.stageRoot.add(spaceEnv);
+      return;
+    }
+
+    // 7–14. Lazy-built Themed Worlds (Jurassic, Hogwarts, Cyberpunk, City, Marvel, DC, Halloween, Natal)
+    const lazyEntry = this.newEnvs?.ensureTheme(bgId);
+    if (lazyEntry) {
+      this.envGroups[bgId] = lazyEntry.group;
+      this.stageRoot.add(lazyEntry.group);
+      for (const floorMesh of lazyEntry.floorMeshes) {
+        this.interactiveRoots.push(floorMesh);
+      }
     }
   }
 
   private applyBackgroundTheme(bgId: string): void {
     this.activeBackgroundId = bgId;
+    if (!this.sceneInitialized) return;
+
+    this.ensureThemeBuilt(bgId);
     Object.entries(this.envGroups).forEach(([id, group]) => {
       group.visible = id === bgId;
     });
@@ -1425,6 +1466,9 @@ export class MiauXRScene extends xb.Script {
   }
 
   public throwBall(localTarget?: THREE.Vector3): void {
+    if (this.ballPhysics.getEngineName() === 'kinematic') {
+      void this.ballPhysics.init();
+    }
     if (this.isSleeping) {
       this.callbacks.onToggleSleep();
     }
@@ -2377,6 +2421,15 @@ export class MiauXRScene extends xb.Script {
   }
 
   dispose(): void {
+    this.disposed = true;
+    if (this.pmremTimer !== null) {
+      clearTimeout(this.pmremTimer);
+      this.pmremTimer = null;
+    }
+    if (this.rapierTimer !== null) {
+      clearTimeout(this.rapierTimer);
+      this.rapierTimer = null;
+    }
     window.removeEventListener('deviceorientation', this.gyroListener);
     if (this.boundCanvas) {
       this.boundCanvas.removeEventListener(

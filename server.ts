@@ -173,6 +173,9 @@ async function startServer() {
   const app = express();
   const server = http.createServer(app);
   app.use(express.json({ limit: '15mb' }));
+  app.get('/api/health', (_req, res) => {
+    res.status(200).json({ ok: true });
+  });
   startSuperiorModelRecoveryMonitor(getAIClient);
   startPushMonitor();
 
@@ -820,9 +823,10 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  let viteServer: { close: () => Promise<void> } | null = null;
   if (!IS_PROD) {
-    const vitePromise = import('vite').then(({ createServer: createViteServer }) =>
-      createViteServer({
+    const vitePromise = import('vite').then(async ({ createServer: createViteServer }) => {
+      const vite = await createViteServer({
         server: {
           middlewareMode: true,
           allowedHosts: true,
@@ -830,8 +834,10 @@ async function startServer() {
           ws: false,
         },
         appType: 'spa',
-      })
-    );
+      });
+      viteServer = vite;
+      return vite;
+    });
     vitePromise.catch((err) => {
       console.error('Erro ao inicializar Vite dev middleware:', err);
     });
@@ -1073,6 +1079,32 @@ async function startServer() {
   server.listen(PORT, HOST, () => {
     console.log(`Servidor Miau rodando em http://${HOST}:${PORT}`);
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const forceTimer = setTimeout(() => process.exit(0), 2000);
+    forceTimer.unref();
+    try {
+      wss.close();
+    } catch {
+      // Ignore WS close errors
+    }
+    server.close(() => {
+      Promise.resolve(viteServer?.close())
+        .catch(() => {})
+        .finally(() => process.exit(0));
+    });
+    if (!server.listening) {
+      Promise.resolve(viteServer?.close())
+        .catch(() => {})
+        .finally(() => process.exit(0));
+    }
+    void signal;
+  };
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 startServer().catch((err) => {

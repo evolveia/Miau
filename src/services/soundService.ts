@@ -1,5 +1,9 @@
+const SFX_VOLUME_STORAGE_KEY = 'miau_sfx_volume_v1';
+
 class SoundService {
   private ctx: AudioContext | null = null;
+  private sfxGain: GainNode | null = null;
+  private sfxVolume = 0.85;
   private activeAudio: HTMLAudioElement | null = null;
   private activeBufferSource: AudioBufferSourceNode | null = null;
   private mediaRecorder: MediaRecorder | null = null;
@@ -15,6 +19,52 @@ class SoundService {
   private lullabyStep = 0;
   public enabled = true;
 
+  constructor() {
+    this.sfxVolume = this.loadStoredSfxVolume();
+  }
+
+  private loadStoredSfxVolume(): number {
+    try {
+      if (typeof localStorage === 'undefined') return 0.85;
+      const raw = localStorage.getItem(SFX_VOLUME_STORAGE_KEY);
+      if (!raw) return 0.85;
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed)) {
+        return Math.max(0, Math.min(1, parsed));
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return 0.85;
+  }
+
+  public getSfxVolume(): number {
+    return this.sfxVolume;
+  }
+
+  public setSfxVolume(volume: number): number {
+    const clamped = Math.max(0, Math.min(1, Number(volume) || 0));
+    this.sfxVolume = clamped;
+    if (this.sfxGain && this.ctx) {
+      try {
+        this.sfxGain.gain.setValueAtTime(clamped, this.ctx.currentTime);
+      } catch {
+        this.sfxGain.gain.value = clamped;
+      }
+    }
+    if (this.activeAudio) {
+      this.activeAudio.volume = clamped;
+    }
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(SFX_VOLUME_STORAGE_KEY, String(clamped));
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return this.sfxVolume;
+  }
+
   private getContext(): AudioContext | null {
     if (!this.enabled || typeof window === 'undefined') return null;
     if (!this.ctx) {
@@ -24,12 +74,25 @@ class SoundService {
           .webkitAudioContext;
       if (AudioCtx) {
         this.ctx = new AudioCtx();
+        this.sfxGain = this.ctx.createGain();
+        this.sfxGain.gain.value = this.sfxVolume;
+        this.sfxGain.connect(this.ctx.destination);
       }
+    } else if (!this.sfxGain) {
+      this.sfxGain = this.ctx.createGain();
+      this.sfxGain.gain.value = this.sfxVolume;
+      this.sfxGain.connect(this.ctx.destination);
     }
     if (this.ctx && this.ctx.state === 'suspended') {
       void this.ctx.resume().catch(() => {});
     }
     return this.ctx;
+  }
+
+  private getSfxOutput(): AudioNode | null {
+    const ctx = this.getContext();
+    if (!ctx) return null;
+    return this.sfxGain ?? ctx.destination;
   }
 
   /**
@@ -122,9 +185,11 @@ class SoundService {
     gain.gain.linearRampToValueAtTime(0.22, now + 0.05);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
 
+    const out = this.getSfxOutput();
+    if (!out) return;
     osc.connect(filter);
     filter.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(out);
 
     osc.start(now);
     osc.stop(now + 0.4);
@@ -153,10 +218,12 @@ class SoundService {
     gain.gain.linearRampToValueAtTime(0.09, now + 0.55);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.85);
 
+    const out = this.getSfxOutput();
+    if (!out) return;
     lfo.connect(lfoGain);
     lfoGain.connect(gain.gain);
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(out);
 
     lfo.start(now);
     osc.start(now);
@@ -177,7 +244,7 @@ class SoundService {
       gain.gain.setValueAtTime(0.12, now + i * 0.07);
       gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.07 + 0.18);
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(this.getSfxOutput() ?? ctx.destination);
       osc.start(now + i * 0.07);
       osc.stop(now + i * 0.07 + 0.2);
     });
@@ -186,7 +253,8 @@ class SoundService {
   playBubble(): void {
     if (!this.enabled) return;
     const ctx = this.getContext();
-    if (!ctx) return;
+    const out = this.getSfxOutput();
+    if (!ctx || !out) return;
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
@@ -196,7 +264,7 @@ class SoundService {
     gain.gain.setValueAtTime(0.14, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(out);
     osc.start(now);
     osc.stop(now + 0.12);
   }
@@ -204,7 +272,8 @@ class SoundService {
   playCrunch(): void {
     if (!this.enabled) return;
     const ctx = this.getContext();
-    if (!ctx) return;
+    const out = this.getSfxOutput();
+    if (!ctx || !out) return;
     const now = ctx.currentTime;
     [0, 0.14].forEach((offset) => {
       const osc = ctx.createOscillator();
@@ -215,7 +284,7 @@ class SoundService {
       gain.gain.setValueAtTime(0.08, now + offset);
       gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.09);
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(out);
       osc.start(now + offset);
       osc.stop(now + offset + 0.1);
     });
@@ -224,7 +293,8 @@ class SoundService {
   playShakeDrops(): void {
     if (!this.enabled) return;
     const ctx = this.getContext();
-    if (!ctx) return;
+    const out = this.getSfxOutput();
+    if (!ctx || !out) return;
     const now = ctx.currentTime;
     [0, 0.09, 0.18, 0.27].forEach((offset, idx) => {
       const osc = ctx.createOscillator();
@@ -236,7 +306,7 @@ class SoundService {
       gain.gain.setValueAtTime(0.09, now + offset);
       gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.08);
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(out);
       osc.start(now + offset);
       osc.stop(now + offset + 0.09);
     });
@@ -245,7 +315,8 @@ class SoundService {
   playScratch(): void {
     if (!this.enabled) return;
     const ctx = this.getContext();
-    if (!ctx) return;
+    const out = this.getSfxOutput();
+    if (!ctx || !out) return;
     const now = ctx.currentTime;
     [0, 0.11, 0.22].forEach((offset) => {
       const osc = ctx.createOscillator();
@@ -256,9 +327,32 @@ class SoundService {
       gain.gain.setValueAtTime(0.11, now + offset);
       gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.08);
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(out);
       osc.start(now + offset);
       osc.stop(now + offset + 0.09);
+    });
+  }
+
+  playAlarmTone(): void {
+    if (!this.enabled) return;
+    const ctx = this.getContext();
+    const out = this.getSfxOutput();
+    if (!ctx || !out) return;
+    const now = ctx.currentTime;
+    const notes = [587.33, 783.99, 987.77, 1174.66];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      const t0 = now + idx * 0.16;
+      osc.frequency.setValueAtTime(freq, t0);
+      gain.gain.setValueAtTime(0.001, t0);
+      gain.gain.linearRampToValueAtTime(0.16, t0 + 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.36);
+      osc.connect(gain);
+      gain.connect(out);
+      osc.start(t0);
+      osc.stop(t0 + 0.38);
     });
   }
 
@@ -289,7 +383,7 @@ class SoundService {
       gain.gain.linearRampToValueAtTime(0.055, now + 0.06);
       gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.72);
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(this.getSfxOutput() ?? ctx.destination);
       osc.start(now);
       osc.stop(now + 0.75);
     };
@@ -331,7 +425,7 @@ class SoundService {
       const src = ctx.createBufferSource();
       src.buffer = decoded;
       src.playbackRate.value = Math.max(0.5, Math.min(1.5, playbackRate));
-      src.connect(ctx.destination);
+      src.connect(this.getSfxOutput() ?? ctx.destination);
       this.activeBufferSource = src;
       onStart?.();
       await new Promise<void>((resolve) => {
@@ -376,6 +470,7 @@ class SoundService {
       return;
     }
     const audio = new Audio(`data:${mimeType};base64,${base64Audio}`);
+    audio.volume = this.sfxVolume;
     if (playbackRate !== 1) {
       audio.preservesPitch = true;
       audio.playbackRate = Math.max(0.5, Math.min(1.5, playbackRate));
@@ -424,6 +519,7 @@ class SoundService {
       return;
     }
     const audio = new Audio(dataUrl);
+    audio.volume = this.sfxVolume;
     this.activeAudio = audio;
     audio.onplay = () => onStart?.();
     audio.onended = () => {

@@ -294,16 +294,19 @@ export async function bootXRRuntime(
   options.xrButton.startSimulatorText = 'Abrir Sala 3D (Simulador)';
 
   xb.add(xrScene);
+  const vrSupportedPromise =
+    'xr' in navigator && navigator.xr
+      ? navigator.xr.isSessionSupported('immersive-vr').catch(() => false)
+      : Promise.resolve(false);
+
   await xb.init(options);
 
-  let vrSupported = false;
-  if ('xr' in navigator && navigator.xr) {
-    try {
-      vrSupported = await navigator.xr.isSessionSupported('immersive-vr');
-    } catch {
-      vrSupported = false;
-    }
-  }
+  const renderer = xb.core.renderer as unknown as
+    | { setPixelRatio?: (ratio: number) => void }
+    | undefined;
+  renderer?.setPixelRatio?.(Math.min(window.devicePixelRatio || 1, 2));
+
+  const vrSupported = await vrSupportedPromise;
 
   interface InternalSessionManager {
     disposed?: boolean;

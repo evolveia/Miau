@@ -251,9 +251,33 @@ export interface ThemedEnvironmentsBuildResult {
   dispose: () => void;
 }
 
+export interface LazyThemedEnvironmentEntry {
+  group: THREE.Group;
+  floorMeshes: THREE.Object3D[];
+}
+
+export interface LazyThemedEnvironmentsController {
+  themeIds: readonly string[];
+  hasTheme: (bgId: string) => boolean;
+  ensureTheme: (bgId: string) => LazyThemedEnvironmentEntry | null;
+  update: (activeBgId: string, dt: number, t: number) => void;
+  dispose: () => void;
+}
+
+const NEW_THEME_IDS = [
+  'bg_jurassic',
+  'bg_hogwarts',
+  'bg_cyberpunk',
+  'bg_city',
+  'bg_marvel',
+  'bg_dc',
+  'bg_halloween',
+  'bg_natal',
+] as const;
+
 const _snowDummy = new THREE.Object3D();
 
-export function buildNewThemedEnvironments3D(): ThemedEnvironmentsBuildResult {
+export function createLazyNewThemedEnvironments3D(): LazyThemedEnvironmentsController {
   const disposableGeos: THREE.BufferGeometry[] = [];
   const disposableMats: THREE.Material[] = [];
   const disposableTex: THREE.Texture[] = [];
@@ -271,8 +295,9 @@ export function buildNewThemedEnvironments3D(): ThemedEnvironmentsBuildResult {
     return t;
   };
 
-  const groups: Record<string, THREE.Group> = {};
-  const floorMeshes: THREE.Object3D[] = [];
+  const builtEntries: Record<string, LazyThemedEnvironmentEntry> = {};
+  const updaters: Record<string, (dt: number, t: number) => void> = {};
+  let activeLocalFloors: THREE.Object3D[] = [];
 
   const createFloorDisc = (
     radius: number,
@@ -285,17 +310,19 @@ export function buildNewThemedEnvironments3D(): ThemedEnvironmentsBuildResult {
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.y = height * 0.5;
     mesh.userData.miauAction = 'floor';
-    floorMeshes.push(mesh);
+    activeLocalFloors.push(mesh);
     return mesh;
   };
 
-  // Shared primitive geos for stars & details
-  const smallStarGeo = trackGeo(new THREE.OctahedronGeometry(0.024, 0));
+  const builders: Record<string, () => LazyThemedEnvironmentEntry> = {};
 
   // =========================================================================
   // 1. VALE JURÁSSICO (bg_jurassic)
   // =========================================================================
-  const jurassicEnv = new THREE.Group();
+  builders['bg_jurassic'] = () => {
+    const localFloors: THREE.Object3D[] = [];
+    activeLocalFloors = localFloors;
+    const jurassicEnv = new THREE.Group();
   const jurassicGrassMat = trackMat(
     new THREE.MeshStandardMaterial({ color: 0x65a30d, roughness: 0.85 })
   );
@@ -508,12 +535,33 @@ export function buildNewThemedEnvironments3D(): ThemedEnvironmentsBuildResult {
     jurassicEnv.add(fernCluster);
   }
 
-  groups['bg_jurassic'] = jurassicEnv;
+    updaters['bg_jurassic'] = (_dt: number, t: number) => {
+      dinoNeckPivot.rotation.z = Math.sin(t * 1.2) * 0.08;
+      dinoTail.rotation.y = Math.sin(t * 1.5) * 0.14;
+      for (let i = 0; i < smokePuffs.length; i++) {
+        const puff = smokePuffs[i];
+        const cycle = ((t * 0.45 + (puff.userData.phase as number)) % 1 + 1) % 1;
+        puff.position.y = 0.58 + cycle * 0.42;
+        puff.position.x = Math.sin(t * 1.3 + i) * 0.035;
+        const s = 0.65 + cycle * 0.85;
+        puff.scale.setScalar(s);
+      }
+      for (let i = 0; i < jurassicTorches.length; i++) {
+        const fl = jurassicTorches[i];
+        fl.scale.y = 0.85 + Math.sin(t * 9 + i * 2) * 0.25;
+      }
+    };
+    return { group: jurassicEnv, floorMeshes: localFloors };
+  };
 
   // =========================================================================
   // 2. CASTELO DE MAGIA (bg_hogwarts)
   // =========================================================================
-  const hogwartsEnv = new THREE.Group();
+  builders['bg_hogwarts'] = () => {
+    const localFloors: THREE.Object3D[] = [];
+    activeLocalFloors = localFloors;
+    const smallStarGeo = trackGeo(new THREE.OctahedronGeometry(0.024, 0));
+    const hogwartsEnv = new THREE.Group();
   const magicStoneMat = trackMat(
     new THREE.MeshStandardMaterial({ color: 0x3b0764, roughness: 0.88 })
   );
@@ -659,12 +707,36 @@ export function buildNewThemedEnvironments3D(): ThemedEnvironmentsBuildResult {
     floatingCandles.push(candle);
   });
 
-  groups['bg_hogwarts'] = hogwartsEnv;
+    updaters['bg_hogwarts'] = (dt: number, t: number) => {
+      for (const candle of floatingCandles) {
+        const baseY = candle.userData.baseY as number;
+        const phase = candle.userData.phase as number;
+        candle.position.y = baseY + Math.sin(t * 1.4 + phase) * 0.045;
+        const flame = candle.userData.flame as THREE.Mesh | undefined;
+        if (flame) {
+          flame.scale.set(
+            0.9 + Math.sin(t * 8 + phase) * 0.12,
+            0.9 + Math.cos(t * 10 + phase) * 0.22,
+            0.9 + Math.sin(t * 8 + phase) * 0.12
+          );
+        }
+      }
+      for (const star of hogwartsStars) {
+        const ph = star.userData.phase as number;
+        star.scale.setScalar(0.75 + 0.35 * Math.sin(t * 1.9 + ph));
+        star.rotation.y += dt * 0.6;
+      }
+    };
+    return { group: hogwartsEnv, floorMeshes: localFloors };
+  };
 
   // =========================================================================
   // 3. METRÓPOLE CYBERPUNK (bg_cyberpunk)
   // =========================================================================
-  const cyberEnv = new THREE.Group();
+  builders['bg_cyberpunk'] = () => {
+    const localFloors: THREE.Object3D[] = [];
+    activeLocalFloors = localFloors;
+    const cyberEnv = new THREE.Group();
   const gridCanvas = document.createElement('canvas');
   gridCanvas.width = 512;
   gridCanvas.height = 512;
@@ -809,12 +881,21 @@ export function buildNewThemedEnvironments3D(): ThemedEnvironmentsBuildResult {
   holoBillboard.add(holoFrame, holoBorder, holoCore);
   cyberEnv.add(holoBillboard);
 
-  groups['bg_cyberpunk'] = cyberEnv;
+    updaters['bg_cyberpunk'] = (dt: number, t: number) => {
+      holoBillboard.position.y = 0.54 + Math.sin(t * 1.5) * 0.035;
+      holoCore.rotation.y += dt * 1.8;
+      holoCore.rotation.x += dt * 0.9;
+    };
+    return { group: cyberEnv, floorMeshes: localFloors };
+  };
 
   // =========================================================================
   // 4. CIDADE ENSOLARADA (bg_city)
   // =========================================================================
-  const cityEnv = new THREE.Group();
+  builders['bg_city'] = () => {
+    const localFloors: THREE.Object3D[] = [];
+    activeLocalFloors = localFloors;
+    const cityEnv = new THREE.Group();
   const sidewalkMat = trackMat(
     new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.78 })
   );
@@ -938,12 +1019,24 @@ export function buildNewThemedEnvironments3D(): ThemedEnvironmentsBuildResult {
     cityEnv.add(tree);
   }
 
-  groups['bg_city'] = cityEnv;
+    updaters['bg_city'] = (dt: number, t: number) => {
+      citySun.rotation.y += dt * 0.3;
+      for (const cl of cityClouds) {
+        cl.position.x =
+          (cl.userData.baseX as number) +
+          Math.sin(t * 0.35 + (cl.userData.phase as number)) * 0.14;
+      }
+    };
+    return { group: cityEnv, floorMeshes: localFloors };
+  };
 
   // =========================================================================
   // 5. TORRE DOS HERÓIS (bg_marvel)
   // =========================================================================
-  const marvelEnv = new THREE.Group();
+  builders['bg_marvel'] = () => {
+    const localFloors: THREE.Object3D[] = [];
+    activeLocalFloors = localFloors;
+    const marvelEnv = new THREE.Group();
   const heroDeckMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0x1e3a8a,
@@ -1061,12 +1154,24 @@ export function buildNewThemedEnvironments3D(): ThemedEnvironmentsBuildResult {
   marvelEnv.add(streak1, streak2);
   heroStreaks.push(streak1, streak2);
 
-  groups['bg_marvel'] = marvelEnv;
+    updaters['bg_marvel'] = (dt: number, t: number) => {
+      arcCore.rotation.z += dt * 1.4;
+      const pulse = 1 + Math.sin(t * 3.0) * 0.12;
+      arcCore.scale.setScalar(pulse);
+      for (let i = 0; i < heroStreaks.length; i++) {
+        heroStreaks[i].position.x = -0.52 + Math.sin(t * 1.8 + i) * 0.08;
+      }
+    };
+    return { group: marvelEnv, floorMeshes: localFloors };
+  };
 
   // =========================================================================
   // 6. NOITE EM GOTHAM (bg_dc)
   // =========================================================================
-  const dcEnv = new THREE.Group();
+  builders['bg_dc'] = () => {
+    const localFloors: THREE.Object3D[] = [];
+    activeLocalFloors = localFloors;
+    const dcEnv = new THREE.Group();
   const gothamStoneMat = trackMat(
     new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.82 })
   );
@@ -1177,12 +1282,20 @@ export function buildNewThemedEnvironments3D(): ThemedEnvironmentsBuildResult {
     dcEnv.add(litWin);
   }
 
-  groups['bg_dc'] = dcEnv;
+    updaters['bg_dc'] = (_dt: number, t: number) => {
+      signalPivot.rotation.z = -0.68 + Math.sin(t * 0.65) * 0.18;
+      signalPivot.rotation.x = Math.cos(t * 0.45) * 0.08;
+    };
+    return { group: dcEnv, floorMeshes: localFloors };
+  };
 
   // =========================================================================
   // 7. NOITE DE HALLOWEEN (bg_halloween)
   // =========================================================================
-  const halloweenEnv = new THREE.Group();
+  builders['bg_halloween'] = () => {
+    const localFloors: THREE.Object3D[] = [];
+    activeLocalFloors = localFloors;
+    const halloweenEnv = new THREE.Group();
   const hauntedHillMat = trackMat(
     new THREE.MeshStandardMaterial({ color: 0x3b0764, roughness: 0.9 })
   );
@@ -1323,12 +1436,30 @@ export function buildNewThemedEnvironments3D(): ThemedEnvironmentsBuildResult {
     });
   }
 
-  groups['bg_halloween'] = halloweenEnv;
+    updaters['bg_halloween'] = (_dt: number, t: number) => {
+      for (const bat of flyingBats) {
+        const ang = t * bat.speed + bat.phase;
+        bat.pivot.position.set(
+          Math.cos(ang) * bat.radius,
+          bat.baseY + Math.sin(t * 2.4 + bat.phase) * 0.06,
+          Math.sin(ang) * bat.radius * 0.65 - 0.35
+        );
+        bat.pivot.rotation.y = -ang;
+        const flap = Math.sin(t * 11 + bat.phase) * 0.55;
+        bat.leftWing.rotation.z = flap;
+        bat.rightWing.rotation.z = -flap;
+      }
+    };
+    return { group: halloweenEnv, floorMeshes: localFloors };
+  };
 
   // =========================================================================
   // 8. VILA DE NATAL (bg_natal)
   // =========================================================================
-  const natalEnv = new THREE.Group();
+  builders['bg_natal'] = () => {
+    const localFloors: THREE.Object3D[] = [];
+    activeLocalFloors = localFloors;
+    const natalEnv = new THREE.Group();
   const snowFloorMat = trackMat(
     new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.78 })
   );
@@ -1539,81 +1670,7 @@ export function buildNewThemedEnvironments3D(): ThemedEnvironmentsBuildResult {
   snowInstanced.instanceMatrix.needsUpdate = true;
   natalEnv.add(snowInstanced);
 
-  groups['bg_natal'] = natalEnv;
-
-  // =========================================================================
-  // Per-frame Ambient Animations (Zero GC allocations)
-  // =========================================================================
-  const update = (activeBgId: string, dt: number, t: number): void => {
-    if (activeBgId === 'bg_jurassic') {
-      dinoNeckPivot.rotation.z = Math.sin(t * 1.2) * 0.08;
-      dinoTail.rotation.y = Math.sin(t * 1.5) * 0.14;
-      for (let i = 0; i < smokePuffs.length; i++) {
-        const puff = smokePuffs[i];
-        const cycle = ((t * 0.45 + (puff.userData.phase as number)) % 1 + 1) % 1;
-        puff.position.y = 0.58 + cycle * 0.42;
-        puff.position.x = Math.sin(t * 1.3 + i) * 0.035;
-        const s = 0.65 + cycle * 0.85;
-        puff.scale.setScalar(s);
-      }
-      for (let i = 0; i < jurassicTorches.length; i++) {
-        const fl = jurassicTorches[i];
-        fl.scale.y = 0.85 + Math.sin(t * 9 + i * 2) * 0.25;
-      }
-    } else if (activeBgId === 'bg_hogwarts') {
-      for (const candle of floatingCandles) {
-        const baseY = candle.userData.baseY as number;
-        const phase = candle.userData.phase as number;
-        candle.position.y = baseY + Math.sin(t * 1.4 + phase) * 0.045;
-        const flame = candle.userData.flame as THREE.Mesh | undefined;
-        if (flame) {
-          flame.scale.set(
-            0.9 + Math.sin(t * 8 + phase) * 0.12,
-            0.9 + Math.cos(t * 10 + phase) * 0.22,
-            0.9 + Math.sin(t * 8 + phase) * 0.12
-          );
-        }
-      }
-      for (const star of hogwartsStars) {
-        const ph = star.userData.phase as number;
-        star.scale.setScalar(0.75 + 0.35 * Math.sin(t * 1.9 + ph));
-        star.rotation.y += dt * 0.6;
-      }
-    } else if (activeBgId === 'bg_cyberpunk') {
-      holoBillboard.position.y = 0.54 + Math.sin(t * 1.5) * 0.035;
-      holoCore.rotation.y += dt * 1.8;
-      holoCore.rotation.x += dt * 0.9;
-    } else if (activeBgId === 'bg_city') {
-      citySun.rotation.y += dt * 0.3;
-      for (const cl of cityClouds) {
-        cl.position.x =
-          (cl.userData.baseX as number) +
-          Math.sin(t * 0.35 + (cl.userData.phase as number)) * 0.14;
-      }
-    } else if (activeBgId === 'bg_marvel') {
-      arcCore.rotation.z += dt * 1.4;
-      const pulse = 1 + Math.sin(t * 3.0) * 0.12;
-      arcCore.scale.setScalar(pulse);
-      for (let i = 0; i < heroStreaks.length; i++) {
-        heroStreaks[i].position.x = -0.52 + Math.sin(t * 1.8 + i) * 0.08;
-      }
-    } else if (activeBgId === 'bg_dc') {
-      signalPivot.rotation.z = -0.68 + Math.sin(t * 0.65) * 0.18;
-      signalPivot.rotation.x = Math.cos(t * 0.45) * 0.08;
-    } else if (activeBgId === 'bg_halloween') {
-      for (const bat of flyingBats) {
-        const ang = t * bat.speed + bat.phase;
-        bat.pivot.position.set(
-          Math.cos(ang) * bat.radius,
-          bat.baseY + Math.sin(t * 2.4 + bat.phase) * 0.06,
-          Math.sin(ang) * bat.radius * 0.65 - 0.35
-        );
-        bat.pivot.rotation.y = -ang;
-        const flap = Math.sin(t * 11 + bat.phase) * 0.55;
-        bat.leftWing.rotation.z = flap;
-        bat.rightWing.rotation.z = -flap;
-      }
-    } else if (activeBgId === 'bg_natal') {
+    updaters['bg_natal'] = (dt: number, t: number) => {
       for (let i = 0; i < SNOW_COUNT; i++) {
         const flake = snowData[i];
         flake.y -= flake.speed * dt;
@@ -1628,7 +1685,25 @@ export function buildNewThemedEnvironments3D(): ThemedEnvironmentsBuildResult {
         snowInstanced.setMatrixAt(i, _snowDummy.matrix);
       }
       snowInstanced.instanceMatrix.needsUpdate = true;
-    }
+    };
+    return { group: natalEnv, floorMeshes: localFloors };
+  };
+
+  const hasTheme = (bgId: string): boolean =>
+    Object.prototype.hasOwnProperty.call(builders, bgId);
+
+  const ensureTheme = (bgId: string): LazyThemedEnvironmentEntry | null => {
+    if (builtEntries[bgId]) return builtEntries[bgId];
+    const builder = builders[bgId];
+    if (!builder) return null;
+    const entry = builder();
+    builtEntries[bgId] = entry;
+    return entry;
+  };
+
+  const update = (activeBgId: string, dt: number, t: number): void => {
+    const fn = updaters[activeBgId];
+    if (fn) fn(dt, t);
   };
 
   const dispose = (): void => {
@@ -1637,5 +1712,30 @@ export function buildNewThemedEnvironments3D(): ThemedEnvironmentsBuildResult {
     for (const tex of disposableTex) tex.dispose();
   };
 
-  return { groups, floorMeshes, update, dispose };
+  return {
+    themeIds: NEW_THEME_IDS,
+    hasTheme,
+    ensureTheme,
+    update,
+    dispose,
+  };
+}
+
+export function buildNewThemedEnvironments3D(): ThemedEnvironmentsBuildResult {
+  const controller = createLazyNewThemedEnvironments3D();
+  const groups: Record<string, THREE.Group> = {};
+  const floorMeshes: THREE.Object3D[] = [];
+  for (const id of controller.themeIds) {
+    const entry = controller.ensureTheme(id);
+    if (entry) {
+      groups[id] = entry.group;
+      floorMeshes.push(...entry.floorMeshes);
+    }
+  }
+  return {
+    groups,
+    floorMeshes,
+    update: controller.update,
+    dispose: controller.dispose,
+  };
 }
