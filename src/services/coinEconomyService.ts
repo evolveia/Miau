@@ -13,6 +13,10 @@ export const BALL_COIN_COOLDOWN_MS = 45_000;
 
 export const MINIGAME_DAILY_COIN_CAP = 160;
 
+export const BATH_NEED_HYGIENE_MAX = 80;
+export const BATH_DAILY_COIN_CAP = 45;
+export const BATH_COIN_COOLDOWN_MS = 10 * 60 * 1000;
+
 interface DailyEconomyState {
   dateKey: string;
   petCoinsToday: number;
@@ -20,6 +24,8 @@ interface DailyEconomyState {
   ballCoinsToday: number;
   lastBallCoinAtMs: number;
   minigameCoinsToday: number;
+  bathCoinsToday: number;
+  lastBathCoinAtMs: number;
 }
 
 export interface EconomyClaimResult {
@@ -27,6 +33,14 @@ export interface EconomyClaimResult {
   remainingToday: number;
   cooldownRemainingSec: number;
   reason: 'granted' | 'cooldown' | 'daily_cap';
+}
+
+export interface BathClaimResult {
+  coinsGranted: number;
+  remainingToday: number;
+  cooldownRemainingSec: number;
+  reason: 'granted' | 'cooldown' | 'daily_cap' | 'not_needed';
+  hygieneThreshold: number;
 }
 
 export interface CoinEconomySnapshot {
@@ -38,6 +52,10 @@ export interface CoinEconomySnapshot {
   ballCooldownSec: number;
   minigameCoinsToday: number;
   minigameDailyCap: number;
+  bathCoinsToday: number;
+  bathDailyCap: number;
+  bathCooldownSec: number;
+  bathHygieneThreshold: number;
 }
 
 export interface OrganizedNeedTiming {
@@ -63,6 +81,8 @@ function getDefaultEconomyState(dateKey = getTodayDateKey()): DailyEconomyState 
     ballCoinsToday: 0,
     lastBallCoinAtMs: 0,
     minigameCoinsToday: 0,
+    bathCoinsToday: 0,
+    lastBathCoinAtMs: 0,
   };
 }
 
@@ -86,6 +106,8 @@ function loadEconomyState(ownerId = 'guest'): DailyEconomyState {
         0,
         Math.round(Number(parsed.minigameCoinsToday) || 0)
       ),
+      bathCoinsToday: Math.max(0, Math.round(Number(parsed.bathCoinsToday) || 0)),
+      lastBathCoinAtMs: Math.max(0, Number(parsed.lastBathCoinAtMs) || 0),
     };
   } catch {
     return getDefaultEconomyState(today);
@@ -212,6 +234,65 @@ export function claimMinigameCoins(
   };
 }
 
+export function claimBathCoins(
+  ownerId: string,
+  requestedCoins: number,
+  currentHygiene: number,
+  nowMs = Date.now()
+): BathClaimResult {
+  const state = loadEconomyState(ownerId);
+  const remainingToday = Math.max(0, BATH_DAILY_COIN_CAP - state.bathCoinsToday);
+  const elapsed = nowMs - state.lastBathCoinAtMs;
+  const cooldownRemainingSec =
+    state.lastBathCoinAtMs > 0 && elapsed < BATH_COIN_COOLDOWN_MS
+      ? Math.ceil((BATH_COIN_COOLDOWN_MS - elapsed) / 1000)
+      : 0;
+
+  if (!Number.isFinite(currentHygiene) || currentHygiene >= BATH_NEED_HYGIENE_MAX) {
+    return {
+      coinsGranted: 0,
+      remainingToday,
+      cooldownRemainingSec,
+      reason: 'not_needed',
+      hygieneThreshold: BATH_NEED_HYGIENE_MAX,
+    };
+  }
+
+  if (remainingToday <= 0) {
+    return {
+      coinsGranted: 0,
+      remainingToday: 0,
+      cooldownRemainingSec: 0,
+      reason: 'daily_cap',
+      hygieneThreshold: BATH_NEED_HYGIENE_MAX,
+    };
+  }
+
+  if (cooldownRemainingSec > 0) {
+    return {
+      coinsGranted: 0,
+      remainingToday,
+      cooldownRemainingSec,
+      reason: 'cooldown',
+      hygieneThreshold: BATH_NEED_HYGIENE_MAX,
+    };
+  }
+
+  const coinsGranted = Math.max(0, Math.min(Math.round(requestedCoins), remainingToday));
+  if (coinsGranted > 0) {
+    state.bathCoinsToday += coinsGranted;
+    state.lastBathCoinAtMs = nowMs;
+    saveEconomyState(ownerId, state);
+  }
+  return {
+    coinsGranted,
+    remainingToday: Math.max(0, BATH_DAILY_COIN_CAP - state.bathCoinsToday),
+    cooldownRemainingSec: 0,
+    reason: 'granted',
+    hygieneThreshold: BATH_NEED_HYGIENE_MAX,
+  };
+}
+
 export function getCoinEconomySnapshot(
   ownerId: string,
   nowMs = Date.now()
@@ -225,6 +306,10 @@ export function getCoinEconomySnapshot(
     0,
     BALL_COIN_COOLDOWN_MS - (nowMs - state.lastBallCoinAtMs)
   );
+  const bathRemainingMs = Math.max(
+    0,
+    BATH_COIN_COOLDOWN_MS - (nowMs - state.lastBathCoinAtMs)
+  );
   return {
     petCoinsToday: state.petCoinsToday,
     petDailyCap: PET_DAILY_COIN_CAP,
@@ -235,6 +320,11 @@ export function getCoinEconomySnapshot(
       state.lastBallCoinAtMs > 0 ? Math.ceil(ballRemainingMs / 1000) : 0,
     minigameCoinsToday: state.minigameCoinsToday,
     minigameDailyCap: MINIGAME_DAILY_COIN_CAP,
+    bathCoinsToday: state.bathCoinsToday,
+    bathDailyCap: BATH_DAILY_COIN_CAP,
+    bathCooldownSec:
+      state.lastBathCoinAtMs > 0 ? Math.ceil(bathRemainingMs / 1000) : 0,
+    bathHygieneThreshold: BATH_NEED_HYGIENE_MAX,
   };
 }
 

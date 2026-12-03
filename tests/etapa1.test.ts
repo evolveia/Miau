@@ -43,10 +43,14 @@ import {
 import {
   BALL_COIN_COOLDOWN_MS,
   BALL_DAILY_COIN_CAP,
+  BATH_COIN_COOLDOWN_MS,
+  BATH_DAILY_COIN_CAP,
+  BATH_NEED_HYGIENE_MAX,
   MINIGAME_DAILY_COIN_CAP,
   PET_COIN_COOLDOWN_MS,
   PET_DAILY_COIN_CAP,
   claimBallCoins,
+  claimBathCoins,
   claimMinigameCoins,
   claimPetCoins,
   getCoinEconomySnapshot,
@@ -201,6 +205,8 @@ describe('Etapa 1 - Cloud Progress Normalization & Merge', () => {
         ballCoinsToday: 20,
         lastBallCoinAtMs: 2000,
         minigameCoinsToday: 40,
+        bathCoinsToday: 14,
+        lastBathCoinAtMs: 3000,
       },
       today
     );
@@ -212,6 +218,8 @@ describe('Etapa 1 - Cloud Progress Normalization & Merge', () => {
         ballCoinsToday: 10,
         lastBallCoinAtMs: 1800,
         minigameCoinsToday: 85,
+        bathCoinsToday: 28,
+        lastBathCoinAtMs: 2500,
       },
       today
     );
@@ -224,8 +232,10 @@ describe('Etapa 1 - Cloud Progress Normalization & Merge', () => {
     assert.equal(mergedToday.petCoinsToday, 25);
     assert.equal(mergedToday.ballCoinsToday, 20);
     assert.equal(mergedToday.minigameCoinsToday, 85);
+    assert.equal(mergedToday.bathCoinsToday, 28);
     assert.equal(mergedToday.lastPetCoinAtMs, 1500);
     assert.equal(mergedToday.lastBallCoinAtMs, 2000);
+    assert.equal(mergedToday.lastBathCoinAtMs, 3000);
 
     const staleLocal: DailyEconomyPayload = {
       ...localSameDay,
@@ -240,6 +250,7 @@ describe('Etapa 1 - Cloud Progress Normalization & Merge', () => {
     assert.equal(resetMerged.petCoinsToday, 0);
     assert.equal(resetMerged.ballCoinsToday, 0);
     assert.equal(resetMerged.minigameCoinsToday, 0);
+    assert.equal(resetMerged.bathCoinsToday, 0);
   });
 });
 
@@ -343,10 +354,72 @@ describe('Etapa 1 - Anti-Farming Daily Coin Economy', () => {
     assert.equal(snap.petCoinsToday, 0);
     assert.equal(snap.ballCoinsToday, 0);
     assert.equal(snap.minigameCoinsToday, 0);
+    assert.equal(snap.bathCoinsToday, 0);
 
     const freshClaim = claimPetCoins(owner, 5);
     assert.equal(freshClaim.reason, 'granted');
     assert.equal(freshClaim.coinsGranted, 5);
+  });
+
+  test('enforces bath hygiene need threshold, cooldown, and daily cap', () => {
+    const owner = 'test-bath-owner';
+    const t0 = 1_700_000_000_000;
+
+    // Quando o Miau já está limpo (>= 80%), sabonete + chuveirinho não geram moedas
+    const cleanAttempt100 = claimBathCoins(owner, 14, 100, t0);
+    assert.equal(cleanAttempt100.reason, 'not_needed');
+    assert.equal(cleanAttempt100.coinsGranted, 0);
+    assert.equal(cleanAttempt100.hygieneThreshold, BATH_NEED_HYGIENE_MAX);
+
+    const cleanAttempt80 = claimBathCoins(owner, 14, BATH_NEED_HYGIENE_MAX, t0);
+    assert.equal(cleanAttempt80.reason, 'not_needed');
+    assert.equal(cleanAttempt80.coinsGranted, 0);
+
+    // Quando realmente precisa de banho (< 80%), concede as moedas do primeiro banho
+    const b1 = claimBathCoins(owner, 14, 65, t0);
+    assert.equal(b1.reason, 'granted');
+    assert.equal(b1.coinsGranted, 14);
+    assert.equal(b1.remainingToday, BATH_DAILY_COIN_CAP - 14);
+
+    // Tentativa repetida dentro do cooldown é bloqueada mesmo com higiene baixa
+    const tooSoon = claimBathCoins(owner, 14, 55, t0 + 30_000);
+    assert.equal(tooSoon.reason, 'cooldown');
+    assert.equal(tooSoon.coinsGranted, 0);
+    assert.ok(tooSoon.cooldownRemainingSec > 0);
+
+    const snap = getCoinEconomySnapshot(owner, t0 + 30_000);
+    assert.equal(snap.bathCoinsToday, 14);
+    assert.equal(snap.bathDailyCap, BATH_DAILY_COIN_CAP);
+    assert.ok(snap.bathCooldownSec > 0);
+
+    // Após o cooldown, próximos banhos necessários vão até o teto diário
+    const b2 = claimBathCoins(owner, 15, 60, t0 + BATH_COIN_COOLDOWN_MS + 100);
+    assert.equal(b2.reason, 'granted');
+    assert.equal(b2.coinsGranted, 15);
+
+    const b3 = claimBathCoins(owner, 15, 50, t0 + BATH_COIN_COOLDOWN_MS * 2 + 200);
+    assert.equal(b3.reason, 'granted');
+    assert.equal(b3.coinsGranted, 15);
+    assert.equal(b3.remainingToday, 1);
+
+    const b4Partial = claimBathCoins(
+      owner,
+      15,
+      40,
+      t0 + BATH_COIN_COOLDOWN_MS * 3 + 300
+    );
+    assert.equal(b4Partial.reason, 'granted');
+    assert.equal(b4Partial.coinsGranted, 1);
+    assert.equal(b4Partial.remainingToday, 0);
+
+    const b5Capped = claimBathCoins(
+      owner,
+      15,
+      40,
+      t0 + BATH_COIN_COOLDOWN_MS * 4 + 400
+    );
+    assert.equal(b5Capped.reason, 'daily_cap');
+    assert.equal(b5Capped.coinsGranted, 0);
   });
 });
 

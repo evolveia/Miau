@@ -22,6 +22,8 @@ export interface DailyEconomyPayload {
   ballCoinsToday: number;
   lastBallCoinAtMs: number;
   minigameCoinsToday: number;
+  bathCoinsToday?: number;
+  lastBathCoinAtMs?: number;
 }
 
 type EducationSavedListener = (

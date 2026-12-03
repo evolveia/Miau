@@ -16,17 +16,23 @@ import {
   getTodayDateKey,
 } from '../constants';
 import {
+  formatFirebaseAuthError,
   loadAffectiveMemoryCloud,
+  loadMatchHistoryCloud,
   loadMessages,
-  loadOrCreatePetProfile,
+  loadOrCreatePetProfileWithMeta,
   loadParentalControlCloud,
+  loadRankingRewardsCloud,
   loadTopRankings,
+  loadUserRankingEntryCloud,
   logoutUser,
   registerWithEmail,
   resetPassword,
   saveAffectiveMemoryCloud,
+  saveMatchHistoryItemCloud,
   saveMessage,
   saveParentalControlCloud,
+  saveRankingRewardsCloud,
   saveSettings,
   saveShopAction,
   saveStatsProgress,
@@ -35,6 +41,22 @@ import {
   subscribeAuth,
   upsertRankingEntry,
 } from '../services/firebaseService';
+import {
+  GAME_DISPLAY_META,
+  GAME_IDS,
+  mergeMatchHistoryLists,
+  reconcileAuthenticatedProfile,
+  recoverGameRecordsFromSources,
+} from '../services/playerProgressSyncService';
+import {
+  computeAllCategoryPositions,
+  createEmptyRankingRewardsState,
+  evaluateTop3RewardsAndMessages,
+  loadRankingRewardsLocal,
+  mergeRankingEntriesMonotonic,
+  mergeRankingRewardsStates,
+  saveRankingRewardsLocal,
+} from '../services/rankingRewardService';
 import {
   buildAffectiveMemoryContext,
   createEmptyAffectiveMemory,
@@ -101,6 +123,7 @@ import type {
   MiauMood,
   MiauVisualEffect,
   RankingEntry,
+  RankingRewardsState,
   RoutineCategory,
   RoutineSlotDef,
   ScreenVisibilityPrefs,
@@ -123,9 +146,13 @@ import type { MiauARCamera } from './MiauARCamera';
 import { renderMiauSvg } from './MiauIllustration';
 import type { MiniGameResult } from './MiniGames';
 import {
+  BATH_NEED_HYGIENE_MAX,
   claimBallCoins,
+  claimBathCoins,
   claimMinigameCoins,
   claimPetCoins,
+  formatMinutesCountdown,
+  getCoinEconomySnapshot,
 } from '../services/coinEconomyService';
 import {
   createInitialParentalDashboardState,
@@ -229,6 +256,8 @@ const AUTH_PROFILE_CACHE_PREFIX = 'miau_pet_cache_v1_';
 const AUTH_MSGS_CACHE_PREFIX = 'miau_msgs_cache_v1_';
 const LOCAL_RANKING_KEY = 'miau_local_rankings_v1';
 const LOCAL_MATCH_HISTORY_PREFIX = 'miau_game_history_v1_';
+const PENDING_COINS_DELTA_PREFIX = 'miau_pending_coins_v1_';
+const DEMO_MIGRATED_PREFIX = 'miau_demo_migrated_v1_';
 const SCREEN_PREFS_KEY = 'miau_screen_prefs_v1';
 const CAM_PROMPTED_SESSION_KEY = 'miau_cam_prompted_v1';
 const PERIOD_GREETINGS_STORAGE_PREFIX = 'miau_period_greetings_v1_';
@@ -336,6 +365,7 @@ export class MiauAppUI {
   private miauEffectTimer: number | null = null;
   private kitchenFridgeOpen = false;
   private bathFoamPct = 0;
+  private bathScrubStartedDirty = false;
   private lastBathPointer: { x: number; y: number } | null = null;
   private lastBathFeedbackAt = 0;
   private onboardingActive = false;
@@ -357,6 +387,9 @@ export class MiauAppUI {
   private agendaDraft: AgendaFormDraft = createInitialAgendaFormDraft();
   private activeTriggeredAlarm: AgendaAlarmItem | null = null;
   private agendaCheckTimer: number | null = null;
+  private rankingRewards: RankingRewardsState =
+    createEmptyRankingRewardsState('guest');
+  private lastCloudSyncedCoins: number | null = null;
 
   constructor(
     container: HTMLElement,
@@ -444,6 +477,7 @@ export class MiauAppUI {
     });
     this.profileModal = new UserProfileModalController({
       getProfile: () => this.humanProfile,
+      getGameProgressSummary: () => this.buildUserGameProgressSummary(),
       onSave: async (draft) => {
         const ownerId =
           this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'guest');
@@ -474,6 +508,14 @@ export class MiauAppUI {
         this.learnPreviewLevel = null;
         this.resetAllLearnTracks();
         this.activeModal = 'learn';
+        this.render();
+      },
+      onOpenRanking: () => {
+        void this.openRankingModal();
+      },
+      onOpenShop: () => {
+        this.activeModal = 'customize';
+        this.shopTab = 'hat';
         this.render();
       },
       onRequestRerender: () => {
@@ -782,53 +824,135 @@ export class MiauAppUI {
       syncInteractionBaseline: number
     ) => {
       try {
-        const [cloudProfile, msgs, humanProf, cloudParental, cloudMemory] =
-          await Promise.all([
-            loadOrCreatePetProfile(user),
-            loadMessages(user.uid),
-            loadUserHumanProfile(user, user.uid),
-            loadParentalControlCloud(user.uid).catch((err) => {
-              console.warn('Falha ao carregar controle parental da nuvem:', err);
-              return null;
-            }),
-            loadAffectiveMemoryCloud(user.uid).catch((err) => {
-              console.warn('Falha ao carregar memória afetiva da nuvem:', err);
-              return null;
-            }),
-          ]);
+        const [
+          cloudProfileRes,
+          msgs,
+          humanProf,
+          cloudParental,
+          cloudMemory,
+          remoteRanking,
+          cloudMatchHistory,
+          cloudRankingRewards,
+        ] = await Promise.all([
+          loadOrCreatePetProfileWithMeta(user),
+          loadMessages(user.uid),
+          loadUserHumanProfile(user, user.uid),
+          loadParentalControlCloud(user.uid).catch((err) => {
+            console.warn('Falha ao carregar controle parental da nuvem:', err);
+            return null;
+          }),
+          loadAffectiveMemoryCloud(user.uid).catch((err) => {
+            console.warn('Falha ao carregar memória afetiva da nuvem:', err);
+            return null;
+          }),
+          loadUserRankingEntryCloud(user.uid).catch(() => null),
+          loadMatchHistoryCloud(user.uid).catch((err) => {
+            console.warn('Falha ao carregar histórico de partidas da nuvem:', err);
+            return [] as GameMatchHistoryItem[];
+          }),
+          loadRankingRewardsCloud(user.uid).catch((err) => {
+            console.warn('Falha ao carregar prêmios de ranking da nuvem:', err);
+            return null;
+          }),
+        ]);
 
         if (this.firebaseUser?.uid !== user.uid || this.isDemoSession) return;
+
+        const { profile: cloudProfile, isNewDoc: cloudIsNewDoc } = cloudProfileRes;
+        const cachedProfile = this.loadCachedAuthProfile(user.uid);
+        const demoAlreadyMigrated = this.isDemoMigratedForUser(user.uid);
+        let demoProfile: UserPetProfile | null = null;
+        let demoMatchHistory: GameMatchHistoryItem[] = [];
+        if (!demoAlreadyMigrated) {
+          try {
+            const rawDemo = localStorage.getItem(LOCAL_DEMO_KEY);
+            if (rawDemo) {
+              demoProfile = JSON.parse(rawDemo) as UserPetProfile;
+            }
+          } catch {
+            demoProfile = null;
+          }
+          try {
+            const rawDemoHist = localStorage.getItem(`${LOCAL_MATCH_HISTORY_PREFIX}demo`);
+            if (rawDemoHist) {
+              const parsed = JSON.parse(rawDemoHist);
+              if (Array.isArray(parsed)) {
+                demoMatchHistory = parsed as GameMatchHistoryItem[];
+              }
+            }
+          } catch {
+            demoMatchHistory = [];
+          }
+        }
+
+        const localMatchHistory = this.loadGameMatchHistoryForOwner(user.uid);
+        const mergedMatchHistory = mergeMatchHistoryLists([
+          localMatchHistory,
+          cloudMatchHistory,
+          demoMatchHistory,
+        ]);
+        this.saveGameMatchHistoryForOwner(user.uid, mergedMatchHistory);
+
+        // Backfill missing matchHistory items to Firestore for cross-platform parity
+        const cloudMatchIds = new Set(cloudMatchHistory.map((m) => m.id));
+        const missingCloudMatches = mergedMatchHistory.filter(
+          (m) => !cloudMatchIds.has(m.id)
+        );
+        if (missingCloudMatches.length > 0) {
+          void Promise.all(
+            missingCloudMatches
+              .slice(0, 15)
+              .map((item) =>
+                saveMatchHistoryItemCloud(user.uid, item).catch(() => undefined)
+              )
+          );
+        }
 
         const userInteractedDuringSync =
           startedFromCache &&
           this.lastUserInteractionAt > syncInteractionBaseline;
+        const pendingCoinDelta = this.getPendingCoinDelta(user.uid);
 
-        if (!userInteractedDuringSync) {
-          this.profile = cloudProfile;
-        } else {
-          const mergedOwned = Array.from(
-            new Set([
-              ...(cloudProfile.ownedItems || []),
-              ...(this.profile.ownedItems || []),
-            ])
-          ).slice(0, 50);
-          const mergedAchievements = Array.from(
-            new Set([
-              ...(cloudProfile.unlockedAchievements || []),
-              ...(this.profile.unlockedAchievements || []),
-            ])
-          ).slice(0, 50);
-          this.profile = {
-            ...cloudProfile,
-            ...this.profile,
-            ownedItems: mergedOwned,
-            unlockedAchievements: mergedAchievements,
-          };
+        const reconciled = reconcileAuthenticatedProfile({
+          uid: user.uid,
+          cloudProfile,
+          cloudIsNewDoc,
+          cachedProfile,
+          demoProfile,
+          demoAlreadyMigrated,
+          remoteRanking,
+          mergedMatchHistory,
+          pendingUnsyncedCoinDelta: pendingCoinDelta,
+          userInteractedDuringSync,
+          liveProfile: startedFromCache ? this.profile : null,
+        });
+
+        this.profile = reconciled.profile;
+        this.lastCloudSyncedCoins = cloudProfile.coins;
+        if (reconciled.migratedDemo) {
+          this.markDemoMigratedForUser(user.uid);
         }
 
         this.ensureProfileDefaults();
         this.saveCachedAuthProfile(user.uid, this.profile);
         soundService.setEnabled(this.profile.soundEnabled);
+
+        const localRewards = loadRankingRewardsLocal(user.uid);
+        this.rankingRewards = saveRankingRewardsLocal(
+          mergeRankingRewardsStates(user.uid, localRewards, cloudRankingRewards)
+        );
+
+        if (reconciled.shouldPersistToCloud) {
+          try {
+            await saveStatsProgress(user.uid, this.profile);
+            this.lastCloudSyncedCoins = this.profile.coins;
+            this.clearPendingCoinDelta(user.uid);
+          } catch (err) {
+            console.warn('Falha ao persistir progresso recuperado no Firestore:', err);
+          }
+        } else if (pendingCoinDelta !== 0) {
+          this.clearPendingCoinDelta(user.uid);
+        }
 
         this.humanProfile = humanProf;
         const localParental = loadParentalControlConfig(user.uid);
@@ -870,6 +994,11 @@ export class MiauAppUI {
           this.saveCachedAuthMessages(user.uid, msgs);
         }
 
+        if (reconciled.shouldSyncRanking) {
+          void this.syncRankingEntry();
+        }
+        void this.refreshRankingsAndEvaluateTop3();
+
         this.syncXR();
         window.setTimeout(() => {
           if (this.firebaseUser?.uid !== user.uid || this.isDemoSession) return;
@@ -910,6 +1039,7 @@ export class MiauAppUI {
           } else if (
             this.activeModal === 'menu' ||
             this.activeModal === 'profile' ||
+            this.activeModal === 'ranking' ||
             this.activeModal === 'learn' ||
             this.activeModal === 'parental' ||
             this.activeModal === 'customize'
@@ -922,6 +1052,7 @@ export class MiauAppUI {
         if (!startedFromCache) {
           this.humanProfile = await loadUserHumanProfile(null, user.uid);
           this.parentalConfig = loadParentalControlConfig(user.uid);
+          this.rankingRewards = loadRankingRewardsLocal(user.uid);
           this.showToast('Conectado! Usando cache local enquanto sincroniza.');
         }
       }
@@ -938,6 +1069,8 @@ export class MiauAppUI {
         if (cachedProfile) {
           // Instant boot from local cache while Firestore syncs in parallel
           this.profile = cachedProfile;
+          this.lastCloudSyncedCoins = cachedProfile.coins;
+          this.rankingRewards = loadRankingRewardsLocal(user.uid);
           this.ensureProfileDefaults();
           soundService.setEnabled(this.profile.soundEnabled);
           this.humanProfile = await loadUserHumanProfile(null, user.uid);
@@ -970,6 +1103,7 @@ export class MiauAppUI {
           this.screen === 'game' &&
           (this.activeModal === 'menu' ||
             this.activeModal === 'profile' ||
+            this.activeModal === 'ranking' ||
             this.activeModal === 'learn' ||
             this.activeModal === 'parental')
         ) {
@@ -980,6 +1114,9 @@ export class MiauAppUI {
         this.humanProfile = createEmptyHumanProfile('guest');
         this.parentalConfig = loadParentalControlConfig('guest');
         this.affectiveMemory = createEmptyAffectiveMemory('guest');
+        this.rankingRewards = createEmptyRankingRewardsState('guest');
+        this.lastCloudSyncedCoins = null;
+        this.leaderboard = [];
         this.learnPreviewLevel = null;
         this.syncModularServicesOwner('guest');
         if (preloaderFinished) {
@@ -1421,15 +1558,69 @@ export class MiauAppUI {
     return raw.slice(0, 36);
   }
 
-  private getMatchHistoryStorageKey(): string {
+  private getPendingCoinDelta(uid: string): number {
+    try {
+      const raw = localStorage.getItem(`${PENDING_COINS_DELTA_PREFIX}${uid}`);
+      if (!raw) return 0;
+      const val = Number(raw);
+      return Number.isFinite(val) ? Math.max(0, Math.round(val)) : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  private setPendingCoinDelta(uid: string, delta: number): void {
+    if (!uid) return;
+    try {
+      const safe = Math.max(0, Math.round(delta));
+      if (safe === 0) {
+        localStorage.removeItem(`${PENDING_COINS_DELTA_PREFIX}${uid}`);
+      } else {
+        localStorage.setItem(`${PENDING_COINS_DELTA_PREFIX}${uid}`, String(safe));
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  private clearPendingCoinDelta(uid: string): void {
+    if (!uid) return;
+    try {
+      localStorage.removeItem(`${PENDING_COINS_DELTA_PREFIX}${uid}`);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  private isDemoMigratedForUser(uid: string): boolean {
+    if (!uid) return true;
+    try {
+      return localStorage.getItem(`${DEMO_MIGRATED_PREFIX}${uid}`) === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  private markDemoMigratedForUser(uid: string): void {
+    if (!uid) return;
+    try {
+      localStorage.setItem(`${DEMO_MIGRATED_PREFIX}${uid}`, '1');
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  private getMatchHistoryStorageKey(explicitOwnerId?: string): string {
     const ownerId =
-      this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'local_player');
+      explicitOwnerId ||
+      this.firebaseUser?.uid ||
+      (this.isDemoSession ? 'demo' : 'local_player');
     return `${LOCAL_MATCH_HISTORY_PREFIX}${ownerId}`;
   }
 
-  private loadGameMatchHistory(): GameMatchHistoryItem[] {
+  private loadGameMatchHistoryForOwner(ownerId: string): GameMatchHistoryItem[] {
     try {
-      const raw = localStorage.getItem(this.getMatchHistoryStorageKey());
+      const raw = localStorage.getItem(this.getMatchHistoryStorageKey(ownerId));
       if (!raw) return [];
       const parsed = JSON.parse(raw);
       return Array.isArray(parsed) ? (parsed as GameMatchHistoryItem[]) : [];
@@ -1438,53 +1629,133 @@ export class MiauAppUI {
     }
   }
 
-  private appendGameMatchHistory(
-    res: MiniGameResult,
-    coinsEarned: number
+  private saveGameMatchHistoryForOwner(
+    ownerId: string,
+    items: GameMatchHistoryItem[]
   ): void {
     try {
-      const prev = this.loadGameMatchHistory();
-      const item: GameMatchHistoryItem = {
-        id: `match_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        gameId: res.gameId,
-        gameName: res.gameName,
-        score: res.score,
-        stageReached: res.stageReached || 1,
-        durationSec: res.durationSec,
-        coinsEarned,
-        performanceTier: res.performanceTier,
-        playedAtMs: Date.now(),
-      };
-      const next = [item, ...prev].slice(0, 30);
       localStorage.setItem(
-        this.getMatchHistoryStorageKey(),
-        JSON.stringify(next)
+        this.getMatchHistoryStorageKey(ownerId),
+        JSON.stringify(items.slice(0, 30))
       );
     } catch {
       // ignore storage quota errors
     }
   }
 
+  private loadGameMatchHistory(): GameMatchHistoryItem[] {
+    const ownerId =
+      this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'local_player');
+    return this.loadGameMatchHistoryForOwner(ownerId);
+  }
+
+  private appendGameMatchHistory(
+    res: MiniGameResult,
+    coinsEarned: number
+  ): void {
+    const ownerId =
+      this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'local_player');
+    const item: GameMatchHistoryItem = {
+      id: `match_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      gameId: res.gameId,
+      gameName: res.gameName,
+      score: res.score,
+      stageReached: res.stageReached || 1,
+      durationSec: res.durationSec,
+      coinsEarned,
+      performanceTier: res.performanceTier,
+      playedAtMs: Date.now(),
+    };
+    try {
+      const prev = this.loadGameMatchHistoryForOwner(ownerId);
+      const next = mergeMatchHistoryLists([[item], prev], 30);
+      this.saveGameMatchHistoryForOwner(ownerId, next);
+    } catch {
+      // ignore storage quota errors
+    }
+    if (this.firebaseUser && !this.isDemoSession) {
+      void saveMatchHistoryItemCloud(this.firebaseUser.uid, item).catch((err) => {
+        console.warn('Falha ao salvar partida no Firestore:', err);
+      });
+    }
+  }
+
+  private loadLocalSavedRankings(): RankingEntry[] {
+    try {
+      const raw = localStorage.getItem(LOCAL_RANKING_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as RankingEntry[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private buildCombinedRankingPool(remote?: RankingEntry[]): RankingEntry[] {
+    const currentEntry = this.buildCurrentRankingEntry();
+    const localSaved = this.loadLocalSavedRankings();
+    return mergeRankingEntriesMonotonic(
+      [
+        ...SEED_RANKING_ENTRIES,
+        ...localSaved,
+        ...(remote ?? this.leaderboard),
+        currentEntry,
+      ],
+      currentEntry.id
+    ).sort((a, b) => b.totalScore - a.totalScore || b.bestStage - a.bestStage);
+  }
+
+  private buildUserGameProgressSummary() {
+    this.ensureProfileDefaults();
+    const currentEntry = this.buildCurrentRankingEntry();
+    const pool = this.buildCombinedRankingPool();
+    const positions = computeAllCategoryPositions(pool, currentEntry.id);
+    const recs = this.profile.gameRecords!;
+    const authLabel = this.firebaseUser
+      ? this.firebaseUser.providerData?.some((p) => p.providerId === 'google.com')
+        ? 'Conta Google'
+        : 'Conta por E-mail'
+      : 'Conta Local';
+    const platformLabel = pwaService.isInstalled
+      ? 'Aplicativo Instalado (PWA)'
+      : 'Navegador Web';
+
+    return {
+      accountEmail: this.firebaseUser?.email || undefined,
+      authLabel,
+      platformLabel,
+      coins: this.profile.coins,
+      level: this.profile.level,
+      totalScore: currentEntry.totalScore,
+      bestStage: currentEntry.bestStage,
+      overallRank: positions.all.rank,
+      totalPlayers: positions.all.totalPlayers,
+      totalPrizeCoins: this.rankingRewards.totalPrizeCoins,
+      gameRows: GAME_IDS.map((gameId) => ({
+        gameId,
+        emoji: GAME_DISPLAY_META[gameId].emoji,
+        shortName: GAME_DISPLAY_META[gameId].shortName,
+        highScore: recs[gameId]?.highScore || 0,
+        maxStage: recs[gameId]?.maxStage || 1,
+        plays: recs[gameId]?.plays || 0,
+        totalCoins: recs[gameId]?.totalCoins || 0,
+        rank: positions[gameId].rank,
+      })),
+    };
+  }
+
   private buildCurrentRankingEntry(): RankingEntry {
     this.ensureProfileDefaults();
     const recs = this.profile.gameRecords!;
-    const gameIds: GameId[] = [
-      'fish',
-      'memory',
-      'escape',
-      'galaxy',
-      'pacmiau',
-      'maze',
-    ];
-    const totalScore = gameIds.reduce(
+    const totalScore = GAME_IDS.reduce(
       (sum, id) => sum + (recs[id]?.highScore || 0),
       0
     );
-    const bestStage = gameIds.reduce(
+    const bestStage = GAME_IDS.reduce(
       (max, id) => Math.max(max, recs[id]?.maxStage || 1),
       1
     );
-    const coinsEarned = gameIds.reduce(
+    const coinsEarned = GAME_IDS.reduce(
       (sum, id) => sum + (recs[id]?.totalCoins || 0),
       0
     );
@@ -1523,13 +1794,11 @@ export class MiauAppUI {
   private async syncRankingEntry(): Promise<void> {
     const entry = this.buildCurrentRankingEntry();
     try {
-      const savedRaw = localStorage.getItem(LOCAL_RANKING_KEY);
-      const saved: RankingEntry[] = savedRaw ? JSON.parse(savedRaw) : [];
-      const filtered = saved.filter((r) => r.id !== entry.id);
-      filtered.push(entry);
+      const saved = this.loadLocalSavedRankings();
+      const merged = mergeRankingEntriesMonotonic([...saved, entry], entry.id);
       localStorage.setItem(
         LOCAL_RANKING_KEY,
-        JSON.stringify(filtered.slice(0, 20))
+        JSON.stringify(merged.slice(0, 25))
       );
     } catch {
       // ignore storage errors
@@ -1548,6 +1817,89 @@ export class MiauAppUI {
     }
   }
 
+  private async evaluateAndAwardTop3Rankings(
+    boardPool?: RankingEntry[]
+  ): Promise<void> {
+    const currentEntry = this.buildCurrentRankingEntry();
+    const ownerId =
+      this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'local_player');
+    const pool = boardPool ?? this.buildCombinedRankingPool();
+
+    const evalRes = evaluateTop3RewardsAndMessages({
+      uid: currentEntry.id,
+      playerName: currentEntry.playerName,
+      petName: this.profile.petName || 'Miau',
+      entries: pool,
+      currentState: {
+        ...this.rankingRewards,
+        ownerId,
+      },
+    });
+
+    if (!evalRes.hasUpdates) return;
+
+    this.rankingRewards = saveRankingRewardsLocal({
+      ...evalRes.nextState,
+      ownerId,
+    });
+
+    if (evalRes.coinsAwarded > 0) {
+      this.ensureProfileDefaults();
+      this.addRewards(evalRes.coinsAwarded, 0);
+      this.updateStatusBarsDOM();
+      void this.persistStats();
+    }
+
+    if (this.firebaseUser && !this.isDemoSession) {
+      void saveRankingRewardsCloud(this.firebaseUser.uid, this.rankingRewards).catch(
+        (err) => {
+          console.warn('Falha ao salvar prêmios de ranking no Firestore:', err);
+        }
+      );
+    }
+
+    const latestAward = evalRes.newAwards[0];
+    if (latestAward) {
+      soundService.playCoin();
+      hapticService.achievement();
+      this.spawnFloatingParticle(latestAward.medal);
+      this.setTemporaryMiauEffect('celebrating', 2000);
+      this.mood = 'affectionate';
+      this.currentSpeech = {
+        meowPrefix: `Parabéns ${latestAward.medal}`,
+        text: latestAward.message,
+      };
+      this.updateSpeechDOM();
+      this.updateCharacterSvgDOM();
+      this.showToast(
+        `🏆 ${latestAward.medal} Top 3 em ${latestAward.categoryLabel}! +🪙 ${evalRes.coinsAwarded} moedas para a loja do Miau!`
+      );
+      for (const award of evalRes.newAwards) {
+        void this.persistMessage(
+          {
+            sender: 'miau',
+            meowPrefix: `Parabéns ${award.medal}`,
+            text: award.message,
+            mood: 'affectionate',
+          },
+          true
+        ).then(() => this.refreshChatModalIfOpen());
+      }
+    }
+  }
+
+  private async refreshRankingsAndEvaluateTop3(): Promise<void> {
+    let remote: RankingEntry[] = [];
+    try {
+      remote = await loadTopRankings(25);
+    } catch {
+      remote = [];
+    }
+    const pool = this.buildCombinedRankingPool(remote);
+    this.leaderboard = pool.slice(0, 25);
+    await this.evaluateAndAwardTop3Rankings(pool);
+  }
+
   private async openRankingModal(): Promise<void> {
     this.activeModal = 'ranking';
     this.rankingLoading = true;
@@ -1561,29 +1913,23 @@ export class MiauAppUI {
       remote = [];
     }
 
-    let localSaved: RankingEntry[] = [];
-    try {
-      const raw = localStorage.getItem(LOCAL_RANKING_KEY);
-      if (raw) localSaved = JSON.parse(raw) as RankingEntry[];
-    } catch {
-      localSaved = [];
-    }
-
-    const byId = new Map<string, RankingEntry>();
-    for (const item of [...SEED_RANKING_ENTRIES, ...localSaved, ...remote]) {
-      const prev = byId.get(item.id);
-      if (!prev || item.totalScore >= prev.totalScore) {
-        byId.set(item.id, {
-          ...item,
-          isCurrentUser: item.id === currentEntry.id,
-        });
+    // Recover any higher remote ranking stats into user's profile if local missed them
+    const remoteMe = remote.find((r) => r.id === currentEntry.id) ?? null;
+    if (remoteMe) {
+      const recovered = recoverGameRecordsFromSources({
+        cloudRecords: this.profile.gameRecords,
+        rankingEntry: remoteMe,
+        matchHistory: this.loadGameMatchHistory(),
+      });
+      if (recovered.changedFromCloud) {
+        this.profile.gameRecords = recovered.mergedRecords;
+        void this.persistStats();
       }
     }
-    byId.set(currentEntry.id, currentEntry);
 
-    this.leaderboard = [...byId.values()]
-      .sort((a, b) => b.totalScore - a.totalScore)
-      .slice(0, 20);
+    const pool = this.buildCombinedRankingPool(remote);
+    this.leaderboard = pool.slice(0, 25);
+    await this.evaluateAndAwardTop3Rankings(pool);
     this.rankingLoading = false;
     if (this.activeModal === 'ranking') {
       this.render();
@@ -1760,7 +2106,15 @@ export class MiauAppUI {
       this.saveCachedAuthProfile(this.firebaseUser.uid, this.profile);
       try {
         await saveStatsProgress(this.firebaseUser.uid, this.profile);
+        this.lastCloudSyncedCoins = this.profile.coins;
+        this.clearPendingCoinDelta(this.firebaseUser.uid);
       } catch (e) {
+        if (this.lastCloudSyncedCoins !== null) {
+          this.setPendingCoinDelta(
+            this.firebaseUser.uid,
+            this.profile.coins - this.lastCloudSyncedCoins
+          );
+        }
         console.warn('Falha ao salvar progresso no Firestore:', e);
       }
     } else if (this.isDemoSession) {
@@ -1774,7 +2128,15 @@ export class MiauAppUI {
       this.saveCachedAuthProfile(this.firebaseUser.uid, this.profile);
       try {
         await saveShopAction(this.firebaseUser.uid, this.profile);
+        this.lastCloudSyncedCoins = this.profile.coins;
+        this.clearPendingCoinDelta(this.firebaseUser.uid);
       } catch (e) {
+        if (this.lastCloudSyncedCoins !== null) {
+          this.setPendingCoinDelta(
+            this.firebaseUser.uid,
+            this.profile.coins - this.lastCloudSyncedCoins
+          );
+        }
         console.warn('Falha ao salvar personalização no Firestore:', e);
       }
     } else if (this.isDemoSession) {
@@ -1898,6 +2260,8 @@ export class MiauAppUI {
       }
     }
     this.ensureProfileDefaults();
+    this.rankingRewards = loadRankingRewardsLocal('demo');
+    this.lastCloudSyncedCoins = null;
     this.parentalConfig = loadParentalControlConfig('demo');
     const demoMem = loadAffectiveMemoryLocal('demo');
     this.affectiveMemory = recordMemoryActivityTime(
@@ -2083,31 +2447,61 @@ export class MiauAppUI {
 
   public handleQuickClean(): void {
     this.ensureProfileDefaults();
-    const neededBath = this.profile.stats.hygiene < 92;
+    const ownerId = this.profile.ownerId || 'guest';
+    const hygieneBeforeBath = this.profile.stats.hygiene;
+    const effectiveHygiene = this.bathScrubStartedDirty
+      ? Math.min(hygieneBeforeBath, BATH_NEED_HYGIENE_MAX - 1)
+      : hygieneBeforeBath;
+    this.bathFoamPct = 0;
+    this.bathScrubStartedDirty = false;
     soundService.playBubble();
-    hapticService.bubbles();
+    const bathClaim = claimBathCoins(ownerId, 12, effectiveHygiene);
+    const earnedCoins = bathClaim.coinsGranted;
+    if (earnedCoins > 0) {
+      hapticService.coin();
+    } else {
+      hapticService.bubbles();
+    }
+    const neededHygiene = hygieneBeforeBath < 95;
     this.profile.stats.hygiene = Math.min(100, this.profile.stats.hygiene + 22);
     this.profile.stats.happiness = Math.min(
       100,
       this.profile.stats.happiness + 8
     );
-    this.profile.progress.cleanCount += 1;
-    this.addRewards(neededBath ? 12 : 0, 10);
+    if (effectiveHygiene < BATH_NEED_HYGIENE_MAX || hygieneBeforeBath < 92) {
+      this.profile.progress.cleanCount += 1;
+      this.recordMissionProgress({ type: 'bath' });
+    }
+    this.addRewards(earnedCoins, earnedCoins > 0 ? 10 : neededHygiene ? 4 : 0);
     const claimedRoutine = this.claimRoutineSlot('bath');
     this.evaluateAchievements();
-    this.recordMissionProgress({ type: 'bath' });
     this.mood = 'happy';
     this.triggerMiauReaction('spin');
     this.spawnFloatingParticle('🫧');
     this.currentSpeech = claimedRoutine
       ? {
           meowPrefix: 'Purrr~ ⏰',
-          text: `(Obrigado pelo banho no horário! +${claimedRoutine.bonusCoins} moedas de bônus!)`,
+          text: `(Obrigado pelo banho no horário! +${claimedRoutine.bonusCoins + earnedCoins} moedas!)`,
         }
-      : {
-          meowPrefix: 'Purrr~ 🫧',
-          text: '(Obrigado pelo banho! Fiquei limpinho e cheiroso!)',
-        };
+      : earnedCoins > 0
+        ? {
+            meowPrefix: 'Purrr~ 🫧',
+            text: `(Obrigado pelo banho! Fiquei limpinho e cheiroso! +🪙 ${earnedCoins})`,
+          }
+        : bathClaim.reason === 'not_needed'
+          ? {
+              meowPrefix: 'Purrr~ 🫧',
+              text: '(Já estou limpinho! Moedas do banho liberam abaixo de 80% de higiene.)',
+            }
+          : bathClaim.reason === 'cooldown'
+            ? {
+                meowPrefix: 'Purrr~ 🫧',
+                text: `(Acabei de tomar banho! Novo bônus em ${formatMinutesCountdown(Math.ceil(bathClaim.cooldownRemainingSec / 60))}.)`,
+              }
+            : {
+                meowPrefix: 'Purrr~ 🫧',
+                text: '(Cota diária de moedas do banho concluída! Estude no Vamos Aprender para +🪙!)',
+              };
     this.updateStatusBarsDOM();
     this.updateSpeechDOM();
     this.updateCharacterSvgDOM();
@@ -2726,7 +3120,14 @@ export class MiauAppUI {
       );
     }
     void this.persistStats();
-    void this.syncRankingEntry();
+    void (async () => {
+      try {
+        await this.syncRankingEntry();
+        await this.refreshRankingsAndEvaluateTop3();
+      } catch {
+        // Ignore non-blocking ranking refresh error
+      }
+    })();
     void this.reactToMiniGamePerformance(res);
   }
 
@@ -3245,13 +3646,7 @@ export class MiauAppUI {
             }
             return;
           } catch (err) {
-            const code = (err as { code?: string }).code || '';
-            if (code === 'auth/operation-not-allowed') {
-              this.enterDemoMode(emailOrUser);
-              return;
-            }
-            this.authError =
-              err instanceof Error ? err.message : 'Erro na autenticação.';
+            this.authError = formatFirebaseAuthError(err);
             this.renderLogin();
             return;
           }
@@ -3386,6 +3781,11 @@ export class MiauAppUI {
               bathFoamPct: this.bathFoamPct,
               lullabyPlaying: soundService.isLullabyPlaying(),
               coins: this.profile.coins,
+              hygiene: this.profile.stats.hygiene,
+              bathCoinsRemaining: (() => {
+                const snap = getCoinEconomySnapshot(this.profile.ownerId || 'guest');
+                return Math.max(0, snap.bathDailyCap - snap.bathCoinsToday);
+              })(),
             })}
 
             <!-- Cleaning / Push Opt-in Banner -->
@@ -3546,7 +3946,10 @@ export class MiauAppUI {
     if (this.activeModal === 'feed') {
       body = renderFeedModalHtml();
     } else if (this.activeModal === 'clean') {
-      body = renderCleanModalHtml();
+      body = renderCleanModalHtml(
+        this.profile.stats.hygiene,
+        getCoinEconomySnapshot(this.profile.ownerId || 'guest')
+      );
     } else if (this.activeModal === 'games') {
       body = renderGamesHubModalHtml(this.profile, this.activeMiniGame);
     } else if (this.activeModal === 'customize') {
@@ -3578,14 +3981,19 @@ export class MiauAppUI {
     } else if (this.activeModal === 'achievements') {
       body = renderAchievementsModalHtml(this.profile);
     } else if (this.activeModal === 'ranking') {
+      const currentEntry = this.buildCurrentRankingEntry();
+      const pool = this.buildCombinedRankingPool();
       body = renderRankingModalHtml({
-        currentEntry: this.buildCurrentRankingEntry(),
-        leaderboard: this.leaderboard,
+        currentEntry,
+        leaderboard: pool,
         rankingLoading: this.rankingLoading,
         activeTab: this.rankingTab,
         schoolingFilter: this.rankingSchoolingFilter,
         gameRecords: this.profile.gameRecords!,
         matchHistory: this.loadGameMatchHistory(),
+        positionsByCategory: computeAllCategoryPositions(pool, currentEntry.id),
+        rankingRewards: this.rankingRewards,
+        userCoins: this.profile.coins,
       });
     } else if (this.activeModal === 'routine') {
       const ownerId =
@@ -3632,6 +4040,11 @@ export class MiauAppUI {
       const musicEff = spotifyMusicService.getEffectivePlayback();
       const agendaSnap = agendaAlarmService.getSnapshot();
       const activeAlarms = agendaSnap.alarms.filter((a) => a.enabled);
+      const currentEntry = this.buildCurrentRankingEntry();
+      const menuPositions = computeAllCategoryPositions(
+        this.buildCombinedRankingPool(),
+        currentEntry.id
+      );
       body = renderMenuModalHtml({
         accountLabel:
           this.firebaseUser?.displayName ||
@@ -3641,6 +4054,8 @@ export class MiauAppUI {
         humanProfile: this.humanProfile,
         unlockedCount,
         routineDoneCount: routineDone,
+        coins: this.profile.coins,
+        overallRank: menuPositions.all.rank,
         dailyMissions: {
           completedCount: dailyMissionsSnap.missions.filter((m) => m.completed)
             .length,
@@ -3859,6 +4274,9 @@ export class MiauAppUI {
         this.activeRoom = nextRoom;
         this.kitchenFridgeOpen = false;
         this.isCleaningMode = false;
+        if (nextRoom !== 'bathroom' && this.bathFoamPct === 0) {
+          this.bathScrubStartedDirty = false;
+        }
         const { memory: roomMem } = recordMemoryActivityTime(
           this.affectiveMemory,
           new Date(),
@@ -3905,6 +4323,9 @@ export class MiauAppUI {
     };
 
     const applyBathScrubDelta = (deltaPx: number) => {
+      if (this.profile.stats.hygiene < BATH_NEED_HYGIENE_MAX) {
+        this.bathScrubStartedDirty = true;
+      }
       const nextPct = advanceBathFoamProgress(this.bathFoamPct, deltaPx);
       updateFoamDom(nextPct);
       const now = performance.now();
@@ -3913,45 +4334,94 @@ export class MiauAppUI {
         soundService.playBubble();
         hapticService.bubbles();
         this.spawnFloatingParticle('🫧');
-        this.profile.stats.hygiene = Math.min(100, this.profile.stats.hygiene + 3);
+        if (this.profile.stats.hygiene < 100) {
+          this.profile.stats.hygiene = Math.min(100, this.profile.stats.hygiene + 3);
+        }
         this.profile.stats.happiness = Math.min(100, this.profile.stats.happiness + 1);
         this.updateStatusBarsDOM();
       }
     };
 
     this.root.querySelector('#btn-room-soap')?.addEventListener('click', () => {
+      const firstSoapWhileClean =
+        this.bathFoamPct < 20 &&
+        this.profile.stats.hygiene >= BATH_NEED_HYGIENE_MAX &&
+        !this.bathScrubStartedDirty;
       applyBathScrubDelta(120);
       this.triggerMiauReaction('bounce');
-      if (this.bathFoamPct >= 80) {
+      if (firstSoapWhileClean) {
+        this.showToast(
+          `Miau já está limpinho (${Math.round(this.profile.stats.hygiene)}%)! Moedas do banho liberam abaixo de ${BATH_NEED_HYGIENE_MAX}%.`
+        );
+      } else if (this.bathFoamPct >= 80) {
         this.showToast('Agora toque no 🚿 Chuveirinho para enxaguar!');
       }
     });
 
     this.root.querySelector('#btn-room-showerhead')?.addEventListener('click', () => {
       this.ensureProfileDefaults();
-      const neededBath = this.profile.stats.hygiene < 94 || this.bathFoamPct >= 20;
+      const ownerId = this.profile.ownerId || 'guest';
+      const hygieneBeforeRinse = this.profile.stats.hygiene;
+      const effectiveHygiene = this.bathScrubStartedDirty
+        ? Math.min(hygieneBeforeRinse, BATH_NEED_HYGIENE_MAX - 1)
+        : hygieneBeforeRinse;
+      const hadSoapFoam = this.bathFoamPct >= 20;
       const foamBonus = this.bathFoamPct >= 40 ? 15 : 8;
       this.bathFoamPct = 0;
+      this.bathScrubStartedDirty = false;
       this.isCleaningMode = false;
       soundService.playShakeDrops();
-      hapticService.coin();
-      this.profile.stats.hygiene = Math.min(100, this.profile.stats.hygiene + 30 + foamBonus);
+
+      const bathClaim = claimBathCoins(ownerId, 14, effectiveHygiene);
+      const earnedCoins = bathClaim.coinsGranted;
+      const neededHygieneIncrease = hygieneBeforeRinse < 100 || hadSoapFoam;
+
+      if (earnedCoins > 0) {
+        hapticService.coin();
+      } else {
+        hapticService.bubbles();
+      }
+
+      this.profile.stats.hygiene = Math.min(
+        100,
+        this.profile.stats.hygiene + (hadSoapFoam ? 30 + foamBonus : 22)
+      );
       this.profile.stats.happiness = Math.min(100, this.profile.stats.happiness + 12);
-      this.profile.progress.cleanCount += 1;
-      this.addRewards(neededBath ? 14 : 0, 12);
+      if (effectiveHygiene < BATH_NEED_HYGIENE_MAX || hygieneBeforeRinse < 92) {
+        this.profile.progress.cleanCount += 1;
+        this.recordMissionProgress({ type: 'bath' });
+      }
+      this.addRewards(
+        earnedCoins,
+        earnedCoins > 0 ? 12 : neededHygieneIncrease ? 4 : 0
+      );
       const claimedRoutine = this.claimRoutineSlot('bath');
       this.evaluateAchievements();
-      this.recordMissionProgress({ type: 'bath' });
       this.mood = 'happy';
       this.currentSpeech = claimedRoutine
         ? {
             meowPrefix: 'Brrr! 🚿⏰',
-            text: `(Banho completo no horário! Sacudi as gotinhas! +${claimedRoutine.bonusCoins} moedas!)`,
+            text: `(Banho completo no horário! Sacudi as gotinhas! +${claimedRoutine.bonusCoins + earnedCoins} moedas!)`,
           }
-        : {
-            meowPrefix: 'Brrr! 🚿✨',
-            text: '(Chuveirinho gostoso! Sacudi toda a água e estou cheiroso!)',
-          };
+        : earnedCoins > 0
+          ? {
+              meowPrefix: 'Brrr! 🚿✨',
+              text: `(Chuveirinho gostoso! Sacudi toda a água e estou cheiroso! +🪙 ${earnedCoins} moedas!)`,
+            }
+          : bathClaim.reason === 'not_needed'
+            ? {
+                meowPrefix: 'Brrr! 🚿✨',
+                text: `(Já estou limpinho! Moedas do banho só liberam quando a higiene estiver abaixo de ${BATH_NEED_HYGIENE_MAX}%.)`,
+              }
+            : bathClaim.reason === 'cooldown'
+              ? {
+                  meowPrefix: 'Brrr! 🚿✨',
+                  text: `(Acabei de tomar banho! Novo bônus em ${formatMinutesCountdown(Math.ceil(bathClaim.cooldownRemainingSec / 60))}.)`,
+                }
+              : {
+                  meowPrefix: 'Brrr! 🚿✨',
+                  text: '(Cota diária de moedas do banho completa! Estude nas lições para ganhar mais!)',
+                };
       this.render();
       this.setTemporaryMiauEffect('bath_shake', 1900);
       this.spawnFloatingParticle('💧');
@@ -4056,7 +4526,12 @@ export class MiauAppUI {
       }
       if (this.isCleaningMode) {
         this.ensureProfileDefaults();
-        const neededWash = this.profile.stats.hygiene < 98;
+        const ownerId = this.profile.ownerId || 'guest';
+        const hygieneBeforeTap = this.profile.stats.hygiene;
+        if (hygieneBeforeTap < BATH_NEED_HYGIENE_MAX) {
+          this.bathScrubStartedDirty = true;
+        }
+        const neededWash = hygieneBeforeTap < 98;
         soundService.playBubble();
         hapticService.bubbles();
         this.profile.stats.hygiene = Math.min(100, this.profile.stats.hygiene + 8);
@@ -4064,26 +4539,52 @@ export class MiauAppUI {
           100,
           this.profile.stats.happiness + 3
         );
-        this.addRewards(neededWash ? 4 : 0, 4);
+        this.addRewards(0, neededWash ? 2 : 0);
         this.spawnFloatingParticle('🫧');
         this.updateStatusBarsDOM();
         this.triggerMiauReaction('bounce');
         if (this.profile.stats.hygiene >= 98) {
           this.isCleaningMode = false;
-          this.profile.progress.cleanCount += 1;
+          const effectiveHygiene = this.bathScrubStartedDirty
+            ? Math.min(hygieneBeforeTap, BATH_NEED_HYGIENE_MAX - 1)
+            : hygieneBeforeTap;
+          this.bathScrubStartedDirty = false;
+          const bathClaim = claimBathCoins(ownerId, 12, effectiveHygiene);
+          const earnedCoins = bathClaim.coinsGranted;
+          if (effectiveHygiene < BATH_NEED_HYGIENE_MAX || hygieneBeforeTap < 92) {
+            this.profile.progress.cleanCount += 1;
+            this.recordMissionProgress({ type: 'bath' });
+          }
+          this.addRewards(earnedCoins, earnedCoins > 0 ? 10 : 0);
           const claimedRoutine = this.claimRoutineSlot('bath');
           this.evaluateAchievements();
-          this.recordMissionProgress({ type: 'bath' });
-          hapticService.coin();
+          if (earnedCoins > 0 || claimedRoutine) {
+            hapticService.coin();
+          }
           this.currentSpeech = claimedRoutine
             ? {
                 meowPrefix: 'Purrr~ ⏰',
-                text: `(Obrigado pelo banho no horário! +${claimedRoutine.bonusCoins} moedas de bônus!)`,
+                text: `(Obrigado pelo banho no horário! +${claimedRoutine.bonusCoins + earnedCoins} moedas de bônus!)`,
               }
-            : {
-                meowPrefix: 'Purrr~ ✨',
-                text: '(Obrigado pelo banho de espuma! Estou limpinho e reluzente!)',
-              };
+            : earnedCoins > 0
+              ? {
+                  meowPrefix: 'Purrr~ ✨',
+                  text: `(Obrigado pelo banho de espuma! Estou limpinho e reluzente! +🪙 ${earnedCoins})`,
+                }
+              : bathClaim.reason === 'not_needed'
+                ? {
+                    meowPrefix: 'Purrr~ ✨',
+                    text: `(Já estava limpinho! Moedas do banho liberam abaixo de ${BATH_NEED_HYGIENE_MAX}% de higiene.)`,
+                  }
+                : bathClaim.reason === 'cooldown'
+                  ? {
+                      meowPrefix: 'Purrr~ ✨',
+                      text: `(Banho fresquinho! Novo bônus em ${formatMinutesCountdown(Math.ceil(bathClaim.cooldownRemainingSec / 60))}.)`,
+                    }
+                  : {
+                      meowPrefix: 'Purrr~ ✨',
+                      text: '(Cota diária de moedas do banho completa! Estude nas lições para ganhar mais!)',
+                    };
           this.render();
           this.setTemporaryMiauEffect('bath_shake', 1800);
           this.speakCurrentCaption();
@@ -4306,29 +4807,58 @@ export class MiauAppUI {
     // Clean modal buttons
     this.root.querySelector('#btn-instant-bath')?.addEventListener('click', () => {
       this.ensureProfileDefaults();
-      const neededBath = this.profile.stats.hygiene < 92;
+      const ownerId = this.profile.ownerId || 'guest';
+      const hygieneBeforeBath = this.profile.stats.hygiene;
+      const effectiveHygiene = this.bathScrubStartedDirty
+        ? Math.min(hygieneBeforeBath, BATH_NEED_HYGIENE_MAX - 1)
+        : hygieneBeforeBath;
       this.bathFoamPct = 0;
+      this.bathScrubStartedDirty = false;
       soundService.playShakeDrops();
-      hapticService.bubbles();
+      const bathClaim = claimBathCoins(ownerId, 15, effectiveHygiene);
+      const earnedCoins = bathClaim.coinsGranted;
+      if (earnedCoins > 0) {
+        hapticService.coin();
+      } else {
+        hapticService.bubbles();
+      }
+      const neededHygiene = hygieneBeforeBath < 95;
       this.profile.stats.hygiene = Math.min(100, this.profile.stats.hygiene + 35);
       this.profile.stats.happiness = Math.min(
         100,
         this.profile.stats.happiness + 10
       );
-      this.profile.progress.cleanCount += 1;
-      this.addRewards(neededBath ? 15 : 0, 12);
+      if (effectiveHygiene < BATH_NEED_HYGIENE_MAX || hygieneBeforeBath < 92) {
+        this.profile.progress.cleanCount += 1;
+        this.recordMissionProgress({ type: 'bath' });
+      }
+      this.addRewards(earnedCoins, earnedCoins > 0 ? 12 : neededHygiene ? 4 : 0);
       const claimedRoutine = this.claimRoutineSlot('bath');
       this.evaluateAchievements();
-      this.recordMissionProgress({ type: 'bath' });
       this.currentSpeech = claimedRoutine
         ? {
             meowPrefix: 'Purrr~ ⏰',
-            text: `(Obrigado pelo banho no horário! +${claimedRoutine.bonusCoins} moedas de bônus!)`,
+            text: `(Obrigado pelo banho no horário! +${claimedRoutine.bonusCoins + earnedCoins} moedas!)`,
           }
-        : {
-            meowPrefix: 'Purrr~ 🫧',
-            text: '(Obrigado pelo banho quentinho! Estou cheiroso demais!)',
-          };
+        : earnedCoins > 0
+          ? {
+              meowPrefix: 'Purrr~ 🫧',
+              text: `(Obrigado pelo banho quentinho! Estou cheiroso demais! +🪙 ${earnedCoins})`,
+            }
+          : bathClaim.reason === 'not_needed'
+            ? {
+                meowPrefix: 'Purrr~ 🫧',
+                text: `(Já estou limpinho! Moedas do banho só liberam abaixo de ${BATH_NEED_HYGIENE_MAX}% de higiene.)`,
+              }
+            : bathClaim.reason === 'cooldown'
+              ? {
+                  meowPrefix: 'Purrr~ 🫧',
+                  text: `(Banho fresquinho! Novo bônus em ${formatMinutesCountdown(Math.ceil(bathClaim.cooldownRemainingSec / 60))}.)`,
+                }
+              : {
+                  meowPrefix: 'Purrr~ 🫧',
+                  text: '(Cota diária de moedas do banho completa! Estude nas lições para ganhar mais!)',
+                };
       this.activeModal = 'none';
       this.render();
       this.setTemporaryMiauEffect('bath_shake', 1900);
@@ -4353,6 +4883,13 @@ export class MiauAppUI {
       this.activeModal = 'games';
       this.render();
     });
+    this.root
+      .querySelector('#btn-ranking-open-shop')
+      ?.addEventListener('click', () => {
+        this.activeModal = 'customize';
+        this.shopTab = 'hat';
+        this.render();
+      });
     this.root.querySelectorAll('[data-ranking-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tab = btn.getAttribute('data-ranking-tab') as 'all' | GameId | null;
@@ -5824,6 +6361,9 @@ export class MiauAppUI {
       this.smartReviewState = null;
       this.parentalConfig = loadParentalControlConfig('guest');
       this.affectiveMemory = createEmptyAffectiveMemory('guest');
+      this.rankingRewards = createEmptyRankingRewardsState('guest');
+      this.lastCloudSyncedCoins = null;
+      this.leaderboard = [];
       this.parentalDashboardState = createInitialParentalDashboardState();
       this.learnPreviewLevel = null;
       this.resetAllLearnTracks();

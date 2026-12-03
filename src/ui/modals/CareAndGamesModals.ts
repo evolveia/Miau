@@ -18,7 +18,9 @@ import type {
   GameMatchHistoryItem,
   GameStatsRecord,
   MiauMood,
+  RankingCategoryId,
   RankingEntry,
+  RankingRewardsState,
   RoutineCategory,
   RoutineSlotDef,
   SchoolingLevel,
@@ -30,6 +32,12 @@ import {
   getCoinEconomySnapshot,
   getOrganizedCareSchedule,
 } from '../../services/coinEconomyService';
+import {
+  GAME_PODIUM_PRIZES,
+  OVERALL_PODIUM_PRIZES,
+  computeAllCategoryPositions,
+  type CategoryPositionSummary,
+} from '../../services/rankingRewardService';
 import { getRoomThemeClasses } from '../../services/roomThemeService';
 import {
   WRITING_DAILY_BONUS,
@@ -75,7 +83,20 @@ export function renderFeedModalHtml(): string {
   `;
 }
 
-export function renderCleanModalHtml(): string {
+export function renderCleanModalHtml(
+  hygiene?: number,
+  economySnap?: ReturnType<typeof getCoinEconomySnapshot>
+): string {
+  const hygienePct = typeof hygiene === 'number' ? Math.round(hygiene) : null;
+  const threshold = economySnap?.bathHygieneThreshold ?? 80;
+  const needsBath = hygienePct !== null ? hygienePct < threshold : true;
+  const bathCoinsLine = economySnap
+    ? `🪙 Moedas de banho hoje: ${economySnap.bathCoinsToday}/${economySnap.bathDailyCap}${
+        economySnap.bathCooldownSec > 0
+          ? ` • próximo bônus em ${Math.ceil(economySnap.bathCooldownSec / 60)} min`
+          : ''
+      }`
+    : '';
   return `
     <div class="flex items-center justify-between gap-2 mb-4 shrink-0">
       <div class="flex items-center gap-2 min-w-0">
@@ -85,9 +106,29 @@ export function renderCleanModalHtml(): string {
       <button id="modal-close" type="button" class="w-9 h-9 rounded-full bg-white/90 border border-purple-200 text-purple-800 font-bold shrink-0">✕</button>
     </div>
     <div class="flex-1 min-h-0 flex flex-col justify-center max-w-md mx-auto w-full gap-4">
-      <div class="bg-white/85 rounded-3xl p-5 border border-purple-100 shadow-sm text-center flex flex-col gap-3">
+      <div class="bg-white/85 rounded-3xl p-5 border border-purple-100 shadow-sm text-center flex flex-col gap-2.5">
         <div class="text-5xl">🛁🫧</div>
-        <p class="text-sm font-semibold text-[#5e4294]">Deixe o pelo branquinho do Miau brilhando! Você pode dar um banho rápido ou ativar o modo espuma para esfregar na Sala de Estar.</p>
+        <p class="text-sm font-semibold text-[#5e4294]">Deixe o pelo branquinho do Miau brilhando! Você ganha moedas de banho sempre que a higiene estiver abaixo de ${threshold}%.</p>
+        ${
+          hygienePct !== null
+            ? `<div class="rounded-2xl px-3 py-2 text-xs font-extrabold ${
+                needsBath
+                  ? 'bg-cyan-50 border border-cyan-200 text-cyan-900'
+                  : 'bg-emerald-50 border border-emerald-200 text-emerald-900'
+              }">
+                Higiene atual: ${hygienePct}% · ${
+                  needsBath
+                    ? 'Precisa de banho! (+🪙 ao completar)'
+                    : `Já está limpinho (bônus abaixo de ${threshold}%)`
+                }
+              </div>`
+            : ''
+        }
+        ${
+          bathCoinsLine
+            ? `<div class="text-[11px] font-bold text-amber-800 bg-amber-50/90 border border-amber-200 rounded-xl px-3 py-1.5">${escapeHtml(bathCoinsLine)}</div>`
+            : ''
+        }
       </div>
       <div class="flex flex-col gap-3">
         <button id="btn-instant-bath" class="w-full py-3.5 rounded-2xl bg-gradient-to-r from-cyan-400 to-sky-500 text-white font-display font-bold shadow-md hover:brightness-105">
@@ -544,6 +585,9 @@ export function renderRankingModalHtml(params: {
   schoolingFilter?: RankingSchoolingFilter;
   gameRecords: Record<GameId, GameStatsRecord>;
   matchHistory: GameMatchHistoryItem[];
+  positionsByCategory?: Record<RankingCategoryId, CategoryPositionSummary>;
+  rankingRewards?: RankingRewardsState;
+  userCoins?: number;
 }): string {
   const {
     currentEntry,
@@ -553,6 +597,8 @@ export function renderRankingModalHtml(params: {
     schoolingFilter = 'all',
     gameRecords,
     matchHistory,
+    rankingRewards,
+    userCoins,
   } = params;
   const activeTabInfo =
     RANKING_TABS.find((t) => t.id === activeTab) ?? RANKING_TABS[0];
@@ -566,7 +612,14 @@ export function renderRankingModalHtml(params: {
     schoolingFilter,
   });
 
+  const positions =
+    params.positionsByCategory ??
+    computeAllCategoryPositions(leaderboard, currentEntry.id);
+  const activePosition = positions[activeTab];
   const myStats = getEntryScoreForTab(currentEntry, activeTab);
+  const displayCoins =
+    typeof userCoins === 'number' ? userCoins : currentEntry.coinsEarned;
+  const recentNotices = rankingRewards?.congratulatedNotices ?? [];
   const filteredHistory =
     activeTab === 'all'
       ? matchHistory
@@ -581,13 +634,18 @@ export function renderRankingModalHtml(params: {
     { id: 'galaxy', emoji: '🚀', name: 'Galáxia' },
   ];
 
+  const activeRankStr = activePosition?.rank
+    ? `#${activePosition.rank} de ${activePosition.totalPlayers}`
+    : 'Sem pontos ainda';
+
   return `
     <div class="flex items-center justify-between gap-2 mb-2.5 shrink-0">
       <div class="min-w-0">
         <h2 class="font-display text-xl font-bold text-[#3b1f6e] truncate">Ranking & Histórico 🏆</h2>
-        <p class="text-[11px] font-semibold text-[#6b4d9e] truncate">${escapeHtml(activeTabInfo.shortName)}: seu recorde ${myStats.score} pts • Fase ${myStats.stage}</p>
+        <p class="text-[11px] font-semibold text-[#6b4d9e] truncate">${escapeHtml(activeTabInfo.shortName)}: ${escapeHtml(activeRankStr)} • ${myStats.score} pts • Fase ${myStats.stage}</p>
       </div>
       <div class="flex items-center gap-1.5 shrink-0">
+        <button id="btn-ranking-open-shop" type="button" class="px-2.5 py-1.5 rounded-full bg-amber-100 border border-amber-200 text-amber-900 font-extrabold text-[11px] hover:bg-amber-200 transition">🛍️ Loja 🪙 ${displayCoins}</button>
         <button id="btn-ranking-back" type="button" class="px-3 py-1.5 rounded-full bg-white/90 border border-purple-200 text-purple-800 font-bold text-xs">← Jogos</button>
         <button id="modal-close" type="button" class="w-9 h-9 rounded-full bg-white/90 border border-purple-200 text-purple-800 font-bold">✕</button>
       </div>
@@ -621,6 +679,53 @@ export function renderRankingModalHtml(params: {
       rankingLoading
         ? `<div class="flex-1 flex items-center justify-center text-xs font-bold text-[#6b4d9e]">Carregando ranking...</div>`
         : `<div class="flex-1 min-h-0 flex flex-col gap-3 overflow-y-auto miau-scroll pr-1">
+            <!-- Premiação do Pódio & Parabéns ao Top 3 -->
+            <div class="bg-gradient-to-br from-amber-50 via-white to-purple-50 rounded-2xl p-3 border-2 border-amber-300 shadow-sm flex flex-col gap-2 shrink-0">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <div class="text-xs font-extrabold text-[#3b1f6e]">🎉 Parabéns aos 3 Primeiros & Premiação</div>
+                <span class="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-purple-100 text-[#4c2a85]">Seu saldo: 🪙 ${displayCoins}</span>
+              </div>
+              <p class="text-[11px] font-bold text-[#4c2a85] leading-snug bg-white/90 rounded-xl px-2.5 py-2 border border-amber-200">
+                ${escapeHtml(activePosition.podiumShoutoutMessage)}
+              </p>
+              ${
+                activePosition.top3Leaders.length > 0
+                  ? `<div class="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                       ${activePosition.top3Leaders
+                         .map(
+                           (leader) => `
+                             <div class="rounded-xl px-2.5 py-1.5 border ${leader.isCurrentUser ? 'bg-amber-100/90 border-amber-400' : 'bg-white/90 border-purple-100'} flex items-center justify-between gap-1.5">
+                               <div class="min-w-0">
+                                 <div class="text-[11px] font-extrabold text-[#3b1f6e] truncate">${leader.medal} ${escapeHtml(leader.playerName)}</div>
+                                 <div class="text-[10px] font-semibold text-[#6b4d9e]">${leader.score} pts • F.${leader.stage}</div>
+                               </div>
+                               <span class="text-[10px] font-extrabold px-1.5 py-0.5 rounded-full bg-amber-200 text-amber-950 shrink-0">+🪙 ${leader.prizeCoins}</span>
+                             </div>
+                           `
+                         )
+                         .join('')}
+                     </div>`
+                  : ''
+              }
+              <div class="rounded-xl bg-white/85 border border-purple-100 px-2.5 py-2 flex flex-col gap-1 text-[10px] font-bold text-[#5a3696]">
+                <div>🏆 Ranking Geral (Top 3): 🥇 +${OVERALL_PODIUM_PRIZES[1]} 🪙 · 🥈 +${OVERALL_PODIUM_PRIZES[2]} 🪙 · 🥉 +${OVERALL_PODIUM_PRIZES[3]} 🪙</div>
+                <div>🎮 Cada Jogo (Top 3): 🥇 +${GAME_PODIUM_PRIZES[1]} 🪙 · 🥈 +${GAME_PODIUM_PRIZES[2]} 🪙 · 🥉 +${GAME_PODIUM_PRIZES[3]} 🪙 (gaste na loja de acessórios do Miau!)</div>
+              </div>
+              ${
+                recentNotices.length > 0
+                  ? `<div class="rounded-xl bg-emerald-50/90 border border-emerald-200 px-2.5 py-2 flex flex-col gap-1">
+                       <div class="text-[10px] font-extrabold text-emerald-900">🎊 Suas Mensagens de Parabéns do Pódio (${recentNotices.length})</div>
+                       ${recentNotices
+                         .slice(0, 3)
+                         .map(
+                           (n) => `<div class="text-[10px] font-semibold text-emerald-800 leading-snug">${n.medal} ${escapeHtml(n.message)}</div>`
+                         )
+                         .join('')}
+                     </div>`
+                  : ''
+              }
+            </div>
+
             <!-- Melhores Pontuações por Jogo -->
             <div class="bg-white/90 rounded-2xl p-3 border border-purple-100 shrink-0">
               <div class="text-[11px] font-extrabold uppercase tracking-wide text-[#6b4d9e] mb-2">📊 Seus Melhores por Jogo</div>
@@ -906,7 +1011,7 @@ export function renderRoutineModalHtml(
         </div>
         <div class="rounded-xl bg-amber-50/90 border border-amber-200 px-2.5 py-1.5 text-[10px] font-bold text-amber-900 flex items-center justify-between gap-2 flex-wrap">
           <span>🪙 Cota diária equilibrada:</span>
-          <span>Carinho ${economySnap.petCoinsToday}/${economySnap.petDailyCap} · Bolinha ${economySnap.ballCoinsToday}/${economySnap.ballDailyCap} · Jogos ${economySnap.minigameCoinsToday}/${economySnap.minigameDailyCap}</span>
+          <span>Carinho ${economySnap.petCoinsToday}/${economySnap.petDailyCap} · Bolinha ${economySnap.ballCoinsToday}/${economySnap.ballDailyCap} · Banho ${economySnap.bathCoinsToday}/${economySnap.bathDailyCap} · Jogos ${economySnap.minigameCoinsToday}/${economySnap.minigameDailyCap}</span>
         </div>
         ${
           pushSummary

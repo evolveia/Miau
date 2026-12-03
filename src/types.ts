@@ -131,6 +131,29 @@ export interface RankingEntry {
   updatedAtMs: number;
 }
 
+export type RankingCategoryId = 'all' | GameId;
+
+export interface RankingCongratulationNotice {
+  id: string;
+  category: RankingCategoryId;
+  categoryLabel: string;
+  rank: 1 | 2 | 3;
+  medal: '🥇' | '🥈' | '🥉';
+  score: number;
+  stage: number;
+  coinsAwarded: number;
+  message: string;
+  createdAtMs: number;
+}
+
+export interface RankingRewardsState {
+  ownerId: string;
+  claimedTiers: Partial<Record<RankingCategoryId, 1 | 2 | 3>>;
+  totalPrizeCoins: number;
+  congratulatedNotices: RankingCongratulationNotice[];
+  updatedAtMs: number;
+}
+
 export type DailyMissionId =
   | 'daily_math_lesson'
   | 'daily_bath'

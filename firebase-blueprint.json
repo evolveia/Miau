@@ -362,6 +362,8 @@
         "ballCoinsToday": { "type": "integer" },
         "lastBallCoinAtMs": { "type": "integer" },
         "minigameCoinsToday": { "type": "integer" },
+        "bathCoinsToday": { "type": "integer" },
+        "lastBathCoinAtMs": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -454,6 +456,77 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "RankingRewards": {
+      "title": "RankingRewards",
+      "description": "Cloud-synced Top-3 podium prize claims and congratulatory notices at /users/{userId}/private/rankingRewards.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "claimedTiers": {
+          "type": "object",
+          "description": "Highest podium rank (1, 2, or 3) claimed per category (all or minigame ID)."
+        },
+        "totalPrizeCoins": { "type": "integer" },
+        "congratulatedNotices": {
+          "type": "array",
+          "description": "Recent Top-3 congratulatory notices and coin awards (max 25)."
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "claimedTiers",
+        "totalPrizeCoins",
+        "congratulatedNotices",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MatchHistoryEntry": {
+      "title": "MatchHistoryEntry",
+      "description": "Cloud-synced individual minigame match result at /users/{userId}/matchHistory/{matchId}.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "matchId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "gameId": {
+          "type": "string",
+          "enum": ["fish", "memory", "escape", "galaxy", "pacmiau", "maze"]
+        },
+        "gameName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "score": { "type": "integer" },
+        "stageReached": { "type": "integer" },
+        "durationSec": { "type": "integer" },
+        "coinsEarned": { "type": "integer" },
+        "performanceTier": { "type": "string", "enum": ["bronze", "silver", "gold"] },
+        "playedAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "matchId",
+        "gameId",
+        "gameName",
+        "score",
+        "stageReached",
+        "durationSec",
+        "coinsEarned",
+        "performanceTier",
+        "playedAtMs",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -463,11 +536,15 @@
     },
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/UserPrivateInfo" },
-      "description": "Isolated private metadata (info, profile UserHumanProfile, parental ParentalControlConfig, and memory AffectiveMemoryProfile) for the user."
+      "description": "Isolated private metadata (info, profile UserHumanProfile, parental ParentalControlConfig, memory AffectiveMemoryProfile, and rankingRewards RankingRewards) for the user."
     },
     "/users/{userId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/ChatMessage" },
-      "description": "Persisted chat messages with Miau."
+      "description": "Persisted chat messages and Top-3 congratulatory messages with Miau."
+    },
+    "/users/{userId}/matchHistory/{matchId}": {
+      "schema": { "$ref": "#/entities/MatchHistoryEntry" },
+      "description": "Cloud-synced minigame match history across Web and PWA App."
     },
     "/users/{userId}/educationProgress/{trackId}": {
       "schema": { "$ref": "#/entities/EducationTrackProgress" },

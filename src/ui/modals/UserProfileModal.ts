@@ -13,15 +13,41 @@ import {
   compressImageFileToDataUrl,
   hasProfileContent,
 } from '../../services/userProfileService';
-import type { SchoolingLevel, UserHumanProfile } from '../../types';
+import type { GameId, SchoolingLevel, UserHumanProfile } from '../../types';
 import { escapeHtml, sanitizeImageDataUrl } from '../../utils/html';
+
+export interface UserGameProgressSummary {
+  accountEmail?: string;
+  authLabel: string;
+  platformLabel: string;
+  coins: number;
+  level: number;
+  totalScore: number;
+  bestStage: number;
+  overallRank: number | null;
+  totalPlayers: number;
+  totalPrizeCoins: number;
+  gameRows: Array<{
+    gameId: GameId;
+    emoji: string;
+    shortName: string;
+    highScore: number;
+    maxStage: number;
+    plays: number;
+    totalCoins: number;
+    rank: number | null;
+  }>;
+}
 
 export interface UserProfileModalDeps {
   getProfile: () => UserHumanProfile;
+  getGameProgressSummary?: () => UserGameProgressSummary;
   onSave: (draft: UserHumanProfile) => Promise<void>;
   onDelete: () => Promise<void>;
   onBackToMenu: () => void;
   onOpenLearn: () => void;
+  onOpenRanking?: () => void;
+  onOpenShop?: () => void;
   onRequestRerender: () => void;
   onToast: (msg: string) => void;
 }
@@ -70,6 +96,71 @@ export class UserProfileModalController {
     this.cameraActive = false;
   }
 
+  private renderPersonalGameStatsCard(summary: UserGameProgressSummary): string {
+    const rankLabel = summary.overallRank
+      ? `#${summary.overallRank} de ${summary.totalPlayers}`
+      : 'Sem pontos ainda';
+    return `
+      <div id="profile-game-summary-card" class="bg-gradient-to-br from-amber-50/95 via-white to-purple-50 rounded-2xl p-3.5 border border-amber-200 shadow-sm flex flex-col gap-2.5 text-left">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <div class="min-w-0">
+            <div class="text-xs font-extrabold text-[#3b1f6e]">🎮 Dados do Usuário, Moedas & Ranking</div>
+            <div class="text-[10px] font-semibold text-[#6b4d9e] truncate">
+              ${escapeHtml(summary.authLabel)}${summary.accountEmail ? ` • ${escapeHtml(summary.accountEmail)}` : ''} • ${escapeHtml(summary.platformLabel)}
+            </div>
+          </div>
+          <span class="text-xs font-extrabold px-2.5 py-1 rounded-full bg-amber-100 border border-amber-200 text-amber-900 shrink-0">🪙 ${summary.coins.toLocaleString('pt-BR')}</span>
+        </div>
+
+        <div class="grid grid-cols-3 gap-1.5 text-center">
+          <div class="rounded-xl bg-white/95 border border-purple-100 px-2 py-1.5">
+            <div class="text-[10px] font-bold text-[#6b4d9e]">Ranking Geral</div>
+            <div class="text-xs font-extrabold text-[#3b1f6e]">🏆 ${escapeHtml(rankLabel)}</div>
+          </div>
+          <div class="rounded-xl bg-white/95 border border-purple-100 px-2 py-1.5">
+            <div class="text-[10px] font-bold text-[#6b4d9e]">Pontuação Total</div>
+            <div class="text-xs font-extrabold text-[#3b1f6e]">⭐ ${summary.totalScore.toLocaleString('pt-BR')} pts</div>
+          </div>
+          <div class="rounded-xl bg-white/95 border border-purple-100 px-2 py-1.5">
+            <div class="text-[10px] font-bold text-[#6b4d9e]">Melhor Fase</div>
+            <div class="text-xs font-extrabold text-[#3b1f6e]">🚩 Fase ${summary.bestStage}</div>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-1.5">
+          ${summary.gameRows
+            .map(
+              (row) => `
+                <div class="rounded-xl bg-white/90 border border-purple-100 px-2.5 py-1.5 flex flex-col gap-0.5">
+                  <div class="flex items-center justify-between gap-1">
+                    <span class="text-[11px] font-extrabold text-[#3b1f6e] truncate">${row.emoji} ${escapeHtml(row.shortName)}</span>
+                    <span class="text-[10px] font-extrabold px-1.5 py-0.2 rounded-full ${row.rank && row.rank <= 3 ? 'bg-amber-100 text-amber-900' : 'bg-purple-100 text-[#5a3696]'}">${row.rank ? `#${row.rank}` : '—'}</span>
+                  </div>
+                  <div class="text-[10px] font-bold text-[#4c2a85]">${row.highScore.toLocaleString('pt-BR')} pts • Fase ${row.maxStage}</div>
+                  <div class="text-[9px] font-semibold text-[#7a60a8]">${row.plays} partida(s) • 🪙 ${row.totalCoins}</div>
+                </div>
+              `
+            )
+            .join('')}
+        </div>
+
+        <div class="flex items-center justify-between gap-2 text-[10px] font-bold text-[#6b4d9e] px-0.5 flex-wrap">
+          <span>Nível ${summary.level}</span>
+          <span>🎁 Prêmios do pódio: +🪙 ${summary.totalPrizeCoins}</span>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2">
+          <button id="btn-profile-open-ranking" type="button" class="py-2 px-2.5 rounded-xl bg-amber-100 border border-amber-200 text-amber-950 font-extrabold text-[11px] hover:bg-amber-200/80 transition">
+            🏆 Ver Ranking e Prêmios
+          </button>
+          <button id="btn-profile-open-shop" type="button" class="py-2 px-2.5 rounded-xl bg-purple-100 border border-purple-200 text-[#4c2a85] font-extrabold text-[11px] hover:bg-purple-200/80 transition">
+            🛍️ Loja de Acessórios
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
   public render(): string {
     const profile = this.deps.getProfile();
     const hasSaved = hasProfileContent(profile);
@@ -77,6 +168,7 @@ export class UserProfileModalController {
     const safePhoto = sanitizeImageDataUrl(activeData.photoDataUrl);
     const age = calculateAgeFromBirthDate(activeData.birthDate);
     const todayIso = new Date().toISOString().slice(0, 10);
+    const gameSummary = this.deps.getGameProgressSummary?.() ?? null;
 
     if (this.mode === 'view' && hasSaved) {
       return `
@@ -135,6 +227,8 @@ export class UserProfileModalController {
               <span class="font-extrabold text-[#3b1f6e]">${escapeHtml(profile.country || 'Brasil')}</span>
             </div>
           </div>
+
+          ${gameSummary ? this.renderPersonalGameStatsCard(gameSummary) : ''}
 
           <button
             id="btn-profile-edit"
@@ -203,6 +297,7 @@ export class UserProfileModalController {
             ? `<div class="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">${escapeHtml(this.errorMessage)}</div>`
             : ''
         }
+        ${gameSummary ? this.renderPersonalGameStatsCard(gameSummary) : ''}
 
         <!-- Photo Section -->
         <div class="bg-white/95 rounded-2xl p-3 border border-purple-100 flex flex-col gap-2.5">
@@ -387,6 +482,16 @@ export class UserProfileModalController {
     root.querySelector('#btn-profile-back')?.addEventListener('click', () => {
       this.disposeCameraStream();
       this.deps.onBackToMenu();
+    });
+
+    root.querySelector('#btn-profile-open-ranking')?.addEventListener('click', () => {
+      this.disposeCameraStream();
+      this.deps.onOpenRanking?.();
+    });
+
+    root.querySelector('#btn-profile-open-shop')?.addEventListener('click', () => {
+      this.disposeCameraStream();
+      this.deps.onOpenShop?.();
     });
 
     if (this.mode === 'view') {

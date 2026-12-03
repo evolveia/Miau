@@ -290,6 +290,8 @@ export function normalizeDailyEconomyPayload(
     ballCoinsToday: clampInt(src.ballCoinsToday, 0, 500, 0),
     lastBallCoinAtMs: clampInt(src.lastBallCoinAtMs, 0, 9999999999999, 0),
     minigameCoinsToday: clampInt(src.minigameCoinsToday, 0, 2000, 0),
+    bathCoinsToday: clampInt(src.bathCoinsToday, 0, 500, 0),
+    lastBathCoinAtMs: clampInt(src.lastBathCoinAtMs, 0, 9999999999999, 0),
   };
 }
 
@@ -309,10 +311,24 @@ export function mergeDailyEconomyPayloads(
       ballCoinsToday: Math.max(local.ballCoinsToday, remote.ballCoinsToday),
       lastBallCoinAtMs: Math.max(local.lastBallCoinAtMs, remote.lastBallCoinAtMs),
       minigameCoinsToday: Math.max(local.minigameCoinsToday, remote.minigameCoinsToday),
+      bathCoinsToday: Math.max(local.bathCoinsToday ?? 0, remote.bathCoinsToday ?? 0),
+      lastBathCoinAtMs: Math.max(local.lastBathCoinAtMs ?? 0, remote.lastBathCoinAtMs ?? 0),
     };
   }
-  if (remoteIsToday) return remote;
-  if (localIsToday) return local;
+  if (remoteIsToday) {
+    return {
+      ...remote,
+      bathCoinsToday: remote.bathCoinsToday ?? 0,
+      lastBathCoinAtMs: remote.lastBathCoinAtMs ?? 0,
+    };
+  }
+  if (localIsToday) {
+    return {
+      ...local,
+      bathCoinsToday: local.bathCoinsToday ?? 0,
+      lastBathCoinAtMs: local.lastBathCoinAtMs ?? 0,
+    };
+  }
   return {
     dateKey: todayDateKey,
     petCoinsToday: 0,
@@ -320,5 +336,7 @@ export function mergeDailyEconomyPayloads(
     ballCoinsToday: 0,
     lastBallCoinAtMs: 0,
     minigameCoinsToday: 0,
+    bathCoinsToday: 0,
+    lastBathCoinAtMs: 0,
   };
 }

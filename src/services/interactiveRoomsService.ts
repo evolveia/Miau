@@ -107,6 +107,8 @@ export function renderRoomInteractiveOverlayHtml(params: {
   bathFoamPct: number;
   lullabyPlaying: boolean;
   coins: number;
+  hygiene?: number;
+  bathCoinsRemaining?: number;
 }): string {
   const room = getHouseRoomDef(params.activeRoom);
 
@@ -181,6 +183,19 @@ export function renderRoomInteractiveOverlayHtml(params: {
   if (params.activeRoom === 'bathroom') {
     const foam = Math.round(params.bathFoamPct);
     const hasFoam = foam >= 25;
+    const hygienePct =
+      typeof params.hygiene === 'number' ? Math.round(params.hygiene) : null;
+    const needsBath = hygienePct !== null ? hygienePct < 80 : true;
+    const bathCoinsLeft =
+      typeof params.bathCoinsRemaining === 'number'
+        ? Math.max(0, Math.round(params.bathCoinsRemaining))
+        : null;
+    const showerSub =
+      hygienePct !== null && !needsBath
+        ? `Limpo (${hygienePct}%)`
+        : bathCoinsLeft === 0
+          ? 'Cota diária cheia'
+          : 'Enxaguar agora';
     return `
       <!-- Soft Bathtub Rim SVG behind feet -->
       <div class="pointer-events-none absolute inset-x-0 bottom-10 flex justify-center z-0 opacity-90">
@@ -194,7 +209,7 @@ export function renderRoomInteractiveOverlayHtml(params: {
       </div>
 
       <!-- Top Foam Meter -->
-      <div class="absolute top-2 left-1/2 -translate-x-1/2 z-20 glass-pill px-3.5 py-1.5 rounded-full flex items-center gap-2 shadow-sm max-w-[92%]">
+      <div class="absolute top-2 left-1/2 -translate-x-1/2 z-20 glass-pill px-3.5 py-1.5 rounded-full flex items-center gap-2 shadow-sm max-w-[94%]">
         <span class="text-sm">🧽</span>
         <div class="w-28 sm:w-36">
           <div class="flex items-center justify-between text-[10px] font-extrabold text-cyan-900">
@@ -205,7 +220,13 @@ export function renderRoomInteractiveOverlayHtml(params: {
             <div id="bath-foam-bar" class="h-full rounded-full bg-gradient-to-r from-cyan-400 to-sky-500 transition-all duration-150" style="width:${foam}%"></div>
           </div>
         </div>
-        <span class="text-[10px] font-bold text-cyan-800 hidden sm:inline">Esfregue o dedo!</span>
+        <span class="text-[10px] font-bold ${needsBath ? 'text-cyan-800' : 'text-emerald-700'} whitespace-nowrap hidden sm:inline">${
+          hygienePct !== null
+            ? needsBath
+              ? `Precisa banho (${hygienePct}%)`
+              : `Limpinho (${hygienePct}%)`
+            : 'Esfregue o dedo!'
+        }</span>
       </div>
 
       <!-- Soap Sponge Quick Boost & Showerhead Rinse -->
@@ -235,7 +256,7 @@ export function renderRoomInteractiveOverlayHtml(params: {
         <span class="text-2xl leading-none">🚿</span>
         <div class="text-left leading-tight">
           <div class="text-[11px] font-extrabold">Chuveirinho</div>
-          <div class="text-[9px] font-bold ${hasFoam ? 'text-cyan-50' : 'text-sky-700'}">Enxaguar agora</div>
+          <div class="text-[9px] font-bold ${hasFoam ? 'text-cyan-50' : 'text-sky-700'}">${escapeHtml(showerSub)}</div>
         </div>
       </button>
     `;

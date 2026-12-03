@@ -29,6 +29,8 @@ export interface MenuModalRenderParams {
     activeCount: number;
     nextAlarmLabel?: string;
   };
+  coins?: number;
+  overallRank?: number | null;
 }
 
 export function renderMenuModalHtml(params: MenuModalRenderParams): string {
@@ -145,9 +147,9 @@ export function renderMenuModalHtml(params: MenuModalRenderParams): string {
         <span class="w-9 h-9 rounded-xl bg-purple-200/70 flex items-center justify-center text-lg shrink-0">🎮</span>
         <div class="flex-1 min-w-0 text-left">
           <div class="font-bold leading-tight">Ranking dos Minijogos</div>
-          <div class="text-[11px] font-semibold text-[#6b4d9e]">Melhores pontuações e fases</div>
+          <div class="text-[11px] font-semibold text-[#6b4d9e]">Melhores pontuações, fases e prêmios</div>
         </div>
-        <span class="text-xs font-extrabold bg-purple-200/80 px-2.5 py-0.5 rounded-full shrink-0">Top</span>
+        <span class="text-xs font-extrabold bg-purple-200/80 px-2.5 py-0.5 rounded-full shrink-0">${params.overallRank ? `#${params.overallRank}` : 'Top'}</span>
       </button>
 
       <button id="btn-menu-achievements" class="w-full py-2.5 px-3 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 font-bold text-sm flex items-center gap-3 text-left hover:bg-amber-100/70 transition">

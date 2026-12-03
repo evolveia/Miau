@@ -16,6 +16,8 @@ export const SUPPORT_WHATSAPP_NUMBER = '5591996156672';
 
 export const XP_PER_LEVEL = 100;
 
+export const DEFAULT_COINS = 2500;
+
 export const INITIAL_GREETING = {
   meowPrefix: 'Miau!',
   text: '(Oi, humano! Vamos brincar?)',
@@ -52,7 +54,7 @@ export function createDefaultGameRecords(): Record<GameId, GameStatsRecord> {
 export const createDefaultProfile = (ownerId: string): UserPetProfile => ({
   ownerId,
   petName: 'Miau',
-  coins: 2500,
+  coins: DEFAULT_COINS,
   level: 5,
   xp: 45,
   stats: {

@@ -23,12 +23,15 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+    function isVerifiedOrEmailUser() {
+      return isSignedIn() && (
+        request.auth.token.email_verified == true
+        || request.auth.token.firebase.sign_in_provider == 'password'
+      );
     }
 
     function isOwner(userId) {
-      return isVerifiedUser() && request.auth.uid == userId;
+      return isVerifiedOrEmailUser() && request.auth.uid == userId;
     }
 
     function isValidStats(stats) {
@@ -281,6 +284,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'ownerId', 'dateKey', 'petCoinsToday', 'lastPetCoinAtMs',
           'ballCoinsToday', 'lastBallCoinAtMs', 'minigameCoinsToday',
+          'bathCoinsToday', 'lastBathCoinAtMs',
           'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId.size() <= 128 && data.ownerId == userId && data.ownerId == request.auth.uid
@@ -290,6 +294,8 @@ service cloud.firestore {
         && data.ballCoinsToday is int && data.ballCoinsToday >= 0 && data.ballCoinsToday <= 500
         && data.lastBallCoinAtMs is int && data.lastBallCoinAtMs >= 0 && data.lastBallCoinAtMs <= 9999999999999
         && data.minigameCoinsToday is int && data.minigameCoinsToday >= 0 && data.minigameCoinsToday <= 2000
+        && (!('bathCoinsToday' in data) || (data.bathCoinsToday is int && data.bathCoinsToday >= 0 && data.bathCoinsToday <= 500))
+        && (!('lastBathCoinAtMs' in data) || (data.lastBathCoinAtMs is int && data.lastBathCoinAtMs >= 0 && data.lastBathCoinAtMs <= 9999999999999))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -350,6 +356,74 @@ service cloud.firestore {
         && data.lastConversationSummary is string && data.lastConversationSummary.size() <= 180
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidClaimedTiersMap(m) {
+      return m is map
+        && m.keys().hasOnly(['all', 'fish', 'memory', 'escape', 'galaxy', 'pacmiau', 'maze'])
+        && (!('all' in m) || (m.all is int && m.all >= 1 && m.all <= 3))
+        && (!('fish' in m) || (m.fish is int && m.fish >= 1 && m.fish <= 3))
+        && (!('memory' in m) || (m.memory is int && m.memory >= 1 && m.memory <= 3))
+        && (!('escape' in m) || (m.escape is int && m.escape >= 1 && m.escape <= 3))
+        && (!('galaxy' in m) || (m.galaxy is int && m.galaxy >= 1 && m.galaxy <= 3))
+        && (!('pacmiau' in m) || (m.pacmiau is int && m.pacmiau >= 1 && m.pacmiau <= 3))
+        && (!('maze' in m) || (m.maze is int && m.maze >= 1 && m.maze <= 3));
+    }
+
+    function isValidRankingNoticeMap(n) {
+      return n is map
+        && n.keys().hasAll(['id', 'category', 'categoryLabel', 'rank', 'medal', 'score', 'stage', 'coinsAwarded', 'message', 'createdAtMs'])
+        && n.keys().hasOnly(['id', 'category', 'categoryLabel', 'rank', 'medal', 'score', 'stage', 'coinsAwarded', 'message', 'createdAtMs'])
+        && n.id is string && n.id.size() >= 1 && n.id.size() <= 64
+        && n.category is string && n.category in ['all', 'fish', 'memory', 'escape', 'galaxy', 'pacmiau', 'maze']
+        && n.categoryLabel is string && n.categoryLabel.size() >= 1 && n.categoryLabel.size() <= 64
+        && n.rank is int && n.rank >= 1 && n.rank <= 3
+        && n.medal is string && n.medal.size() >= 1 && n.medal.size() <= 16
+        && n.score is int && n.score >= 0 && n.score <= 50000000
+        && n.stage is int && n.stage >= 1 && n.stage <= 999
+        && n.coinsAwarded is int && n.coinsAwarded >= 0 && n.coinsAwarded <= 100000
+        && n.message is string && n.message.size() >= 1 && n.message.size() <= 260
+        && n.createdAtMs is int && n.createdAtMs >= 0 && n.createdAtMs <= 9999999999999;
+    }
+
+    function isValidRankingRewards(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'claimedTiers', 'totalPrizeCoins', 'congratulatedNotices',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'claimedTiers', 'totalPrizeCoins', 'congratulatedNotices',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() <= 128 && data.ownerId == userId && data.ownerId == request.auth.uid
+        && isValidClaimedTiersMap(data.claimedTiers)
+        && data.totalPrizeCoins is int && data.totalPrizeCoins >= 0 && data.totalPrizeCoins <= 10000000
+        && data.congratulatedNotices is list && data.congratulatedNotices.size() <= 25
+        && (data.congratulatedNotices.size() == 0 || isValidRankingNoticeMap(data.congratulatedNotices[0]))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMatchHistoryItem(data, userId, matchId) {
+      return data.keys().hasAll([
+          'ownerId', 'matchId', 'gameId', 'gameName', 'score', 'stageReached',
+          'durationSec', 'coinsEarned', 'performanceTier', 'playedAtMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'matchId', 'gameId', 'gameName', 'score', 'stageReached',
+          'durationSec', 'coinsEarned', 'performanceTier', 'playedAtMs', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() <= 128 && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.matchId is string && data.matchId.size() >= 1 && data.matchId.size() <= 64 && data.matchId == matchId
+        && data.gameId is string && data.gameId in ['fish', 'memory', 'escape', 'galaxy', 'pacmiau', 'maze']
+        && data.gameName is string && data.gameName.size() >= 1 && data.gameName.size() <= 64
+        && data.score is int && data.score >= 0 && data.score <= 10000000
+        && data.stageReached is int && data.stageReached >= 1 && data.stageReached <= 999
+        && data.durationSec is int && data.durationSec >= 0 && data.durationSec <= 86400
+        && data.coinsEarned is int && data.coinsEarned >= 0 && data.coinsEarned <= 1000000
+        && data.performanceTier is string && data.performanceTier in ['bronze', 'silver', 'gold']
+        && data.playedAtMs is int && data.playedAtMs >= 0 && data.playedAtMs <= 9999999999999
+        && data.createdAt is timestamp;
     }
 
     function isValidUserUpdateKeys() {
@@ -417,7 +491,7 @@ service cloud.firestore {
       match /private/{docId} {
         allow get: if isValidId(userId)
           && isValidId(docId)
-          && (docId == 'info' || docId == 'profile' || docId == 'parental' || docId == 'memory')
+          && (docId == 'info' || docId == 'profile' || docId == 'parental' || docId == 'memory' || docId == 'rankingRewards')
           && isOwner(userId);
         allow list: if false;
         allow create: if isValidId(userId)
@@ -430,6 +504,7 @@ service cloud.firestore {
             || (docId == 'profile' && isValidUserHumanProfile(incoming(), userId))
             || (docId == 'parental' && isValidParentalConfig(incoming(), userId))
             || (docId == 'memory' && isValidAffectiveMemory(incoming(), userId))
+            || (docId == 'rankingRewards' && isValidRankingRewards(incoming(), userId))
           );
         allow update: if isValidId(userId)
           && isValidId(docId)
@@ -467,10 +542,18 @@ service cloud.firestore {
                 'updatedAt'
               ])
             )
+            || (
+              docId == 'rankingRewards'
+              && isValidRankingRewards(incoming(), userId)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'claimedTiers', 'totalPrizeCoins', 'congratulatedNotices',
+                'updatedAt'
+              ])
+            )
           );
         allow delete: if isValidId(userId)
           && isValidId(docId)
-          && (docId == 'info' || docId == 'profile' || docId == 'parental' || docId == 'memory')
+          && (docId == 'info' || docId == 'profile' || docId == 'parental' || docId == 'memory' || docId == 'rankingRewards')
           && isOwner(userId);
       }
 
@@ -492,6 +575,28 @@ service cloud.firestore {
         allow update: if false;
         allow delete: if isValidId(userId)
           && isValidId(messageId)
+          && isOwner(userId)
+          && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+      }
+
+      match /matchHistory/{matchId} {
+        allow get: if isValidId(userId)
+          && isValidId(matchId)
+          && isOwner(userId)
+          && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(matchId)
+          && isOwner(userId)
+          && isValidMatchHistoryItem(incoming(), userId, matchId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+        allow update: if false;
+        allow delete: if isValidId(userId)
+          && isValidId(matchId)
           && isOwner(userId)
           && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
       }
@@ -567,6 +672,7 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'dateKey', 'petCoinsToday', 'lastPetCoinAtMs',
             'ballCoinsToday', 'lastBallCoinAtMs', 'minigameCoinsToday',
+            'bathCoinsToday', 'lastBathCoinAtMs',
             'updatedAt'
           ])
           && exists(/databases/$(database)/documents/users/$(userId))

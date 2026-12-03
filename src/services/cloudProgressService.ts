@@ -88,7 +88,7 @@ let isHydrating = false;
 
 function isAuthenticatedVerifiedOwner(ownerId: string): boolean {
   const user = auth.currentUser;
-  return Boolean(user && user.uid === ownerId && user.emailVerified);
+  return Boolean(user && user.uid === ownerId);
 }
 
 function readLocalTrackSnapshot(

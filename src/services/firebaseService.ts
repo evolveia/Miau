@@ -5,6 +5,7 @@ import {
   createUserWithEmailAndPassword,
   getAuth,
   onAuthStateChanged,
+  sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -39,9 +40,11 @@ import type {
   ChatMessage,
   DailyRoutineState,
   GameId,
+  GameMatchHistoryItem,
   GameStatsRecord,
   MiauMood,
   RankingEntry,
+  RankingRewardsState,
   SchoolingLevel,
   UserHumanProfile,
   UserPetProfile,
@@ -52,6 +55,8 @@ import {
   normalizeParentalControlConfig,
   type ParentalControlConfig,
 } from './parentalControlService';
+import { GAME_DISPLAY_META, GAME_IDS } from './playerProgressSyncService';
+import { normalizeRankingRewardsState } from './rankingRewardService';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -151,7 +156,40 @@ export async function registerWithEmail(
   password: string
 ): Promise<User> {
   const result = await createUserWithEmailAndPassword(auth, email, password);
+  void sendEmailVerification(result.user).catch(() => undefined);
   return result.user;
+}
+
+export function formatFirebaseAuthError(error: unknown): string {
+  const code = (error as { code?: string })?.code || '';
+  const msg = error instanceof Error ? error.message : String(error || '');
+  if (code === 'auth/email-already-in-use' || msg.includes('email-already-in-use')) {
+    return 'Este e-mail já está cadastrado. Use a aba "Entrar" com sua senha.';
+  }
+  if (code === 'auth/weak-password' || msg.includes('weak-password')) {
+    return 'Escolha uma senha mais forte com pelo menos 6 caracteres.';
+  }
+  if (code === 'auth/invalid-email' || msg.includes('invalid-email')) {
+    return 'E-mail inválido. Verifique o endereço digitado.';
+  }
+  if (
+    code === 'auth/invalid-credential' ||
+    code === 'auth/wrong-password' ||
+    code === 'auth/user-not-found' ||
+    msg.includes('invalid-credential')
+  ) {
+    return 'E-mail ou senha incorretos. Confira seus dados ou use "Esqueci a senha".';
+  }
+  if (code === 'auth/too-many-requests' || msg.includes('too-many-requests')) {
+    return 'Muitas tentativas seguidas. Aguarde alguns instantes e tente novamente.';
+  }
+  if (code === 'auth/operation-not-allowed' || msg.includes('operation-not-allowed')) {
+    return 'Login por e-mail/senha ainda não ativado no Firebase Authentication. Ative "E-mail/senha" no Console do Firebase (Authentication > Sign-in method) ou entre com Google.';
+  }
+  if (code === 'auth/network-request-failed' || msg.includes('network-request-failed')) {
+    return 'Sem conexão com a internet no momento. Verifique sua rede e tente novamente.';
+  }
+  return msg || 'Erro na autenticação. Tente novamente.';
 }
 
 export async function resetPassword(email: string): Promise<void> {
@@ -495,9 +533,55 @@ function enqueueUserWrite<T>(uid: string, task: () => Promise<T>): Promise<T> {
   });
 }
 
-export async function loadOrCreatePetProfile(
+export async function syncPrivateAccountInfo(user: User): Promise<void> {
+  const privatePath = `users/${user.uid}/private/info`;
+  const privateRef = doc(db, 'users', user.uid, 'private', 'info');
+  const displayName = (
+    user.displayName ||
+    user.email?.split('@')[0] ||
+    'Cuidador'
+  ).slice(0, 80);
+  const email = (user.email || '').slice(0, 160);
+
+  let snap;
+  try {
+    snap = await getDoc(privateRef);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, privatePath);
+  }
+
+  if (!snap.exists()) {
+    try {
+      await setDoc(privateRef, {
+        ownerId: user.uid,
+        displayName,
+        email,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, privatePath);
+    }
+    return;
+  }
+
+  const prev = snap.data() as Record<string, unknown>;
+  if (prev.displayName !== displayName || prev.email !== email) {
+    try {
+      await updateDoc(privateRef, {
+        displayName,
+        email,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, privatePath);
+    }
+  }
+}
+
+export async function loadOrCreatePetProfileWithMeta(
   user: User
-): Promise<UserPetProfile> {
+): Promise<{ profile: UserPetProfile; isNewDoc: boolean }> {
   const userPath = `users/${user.uid}`;
   const userRef = doc(db, 'users', user.uid);
   const privatePath = `users/${user.uid}/private/info`;
@@ -532,7 +616,10 @@ export async function loadOrCreatePetProfile(
         }
       });
     }
-    return sanitized;
+    void syncPrivateAccountInfo(user).catch((err) => {
+      console.warn('Falha ao sincronizar informações privadas da conta:', err);
+    });
+    return { profile: sanitized, isNewDoc: false };
   }
 
   const initial = sanitizeProfile(createDefaultProfile(user.uid), user.uid);
@@ -551,7 +638,11 @@ export async function loadOrCreatePetProfile(
   try {
     await setDoc(privateRef, {
       ownerId: user.uid,
-      displayName: (user.displayName || 'Cuidador').slice(0, 80),
+      displayName: (
+        user.displayName ||
+        user.email?.split('@')[0] ||
+        'Cuidador'
+      ).slice(0, 80),
       email: (user.email || '').slice(0, 160),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -571,7 +662,14 @@ export async function loadOrCreatePetProfile(
     console.warn('Não foi possível salvar saudação inicial:', error);
   }
 
-  return initial;
+  return { profile: initial, isNewDoc: true };
+}
+
+export async function loadOrCreatePetProfile(
+  user: User
+): Promise<UserPetProfile> {
+  const res = await loadOrCreatePetProfileWithMeta(user);
+  return res.profile;
 }
 
 function diagnoseUserDocMismatch(
@@ -746,8 +844,11 @@ async function updateUserDocWithLegacyRepair(
                       !isDeepEqual(raw[k], repaired[k])
                   )
                 : Object.keys(repaired);
+              const dr = repaired.dailyRoutine as
+                | { dateKey?: unknown; completedSlots?: unknown }
+                | undefined;
               const meta = raw
-                ? `petLen=${typeof raw.petName === 'string' ? raw.petName.length : -1},owned0=${Array.isArray(raw.ownedItems) ? String(raw.ownedItems[0] ?? '').length : -1},ownedN=${Array.isArray(raw.ownedItems) ? raw.ownedItems.length : -1},coinsInt=${Number.isInteger(raw.coins)},lvlInt=${Number.isInteger(raw.level)},xpInt=${Number.isInteger(raw.xp)},diff=${diffKeys.join('+')}`
+                ? `petLen=${typeof raw.petName === 'string' ? raw.petName.length : -1},owned0=${Array.isArray(raw.ownedItems) ? String(raw.ownedItems[0] ?? '').length : -1},ownedN=${Array.isArray(raw.ownedItems) ? raw.ownedItems.length : -1},coinsInt=${Number.isInteger(raw.coins)},lvlInt=${Number.isInteger(raw.level)},xpInt=${Number.isInteger(raw.xp)},achN=${Array.isArray(repaired.unlockedAchievements) ? repaired.unlockedAchievements.length : -1},routine=${String(dr?.dateKey || '')}:${Array.isArray(dr?.completedSlots) ? dr.completedSlots.length : -1},gamesN=${repaired.gameRecords && typeof repaired.gameRecords === 'object' ? Object.keys(repaired.gameRecords).length : -1},rawCreated=${isFirestoreTimestamp(raw.createdAt)},diff=${diffKeys.join('+')}`
                 : 'noRaw';
               const setErrMsg =
                 setDocErr instanceof Error ? setDocErr.message : String(setDocErr);
@@ -948,6 +1049,35 @@ export async function upsertRankingEntry(
     });
   } catch (error) {
     console.warn('Não foi possível atualizar ranking no Firestore:', path, error);
+  }
+}
+
+export async function loadUserRankingEntryCloud(
+  uid: string
+): Promise<RankingEntry | null> {
+  try {
+    const snap = await getDoc(doc(db, 'rankings', uid));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    return {
+      id: snap.id,
+      playerName: String(d.playerName || 'Jogador'),
+      petName: String(d.petName || 'Miau'),
+      totalScore: Number(d.totalScore || 0),
+      bestStage: Number(d.bestStage || 1),
+      coinsEarned: Number(d.coinsEarned || 0),
+      schooling: sanitizeRankingSchooling(d.schooling),
+      gameScores: d.gameScores
+        ? sanitizeRankingGameMap(d.gameScores, 0, 10000000)
+        : undefined,
+      gameStages: d.gameStages
+        ? sanitizeRankingGameMap(d.gameStages, 1, 999)
+        : undefined,
+      isCurrentUser: true,
+      updatedAtMs: d.updatedAt?.toMillis?.() ?? Date.now(),
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -1339,3 +1469,166 @@ export async function saveAffectiveMemoryCloud(
     updatedAtMs: Date.now(),
   };
 }
+
+function sanitizeMatchId(rawId: string, fallbackMs: number): string {
+  const clean = (rawId || '')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 64);
+  return clean.length >= 1 ? clean : `match_${fallbackMs}`;
+}
+
+export async function loadMatchHistoryCloud(
+  uid: string
+): Promise<GameMatchHistoryItem[]> {
+  const path = `users/${uid}/matchHistory`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'matchHistory'),
+      where('ownerId', '==', uid),
+      limit(30)
+    );
+    const snap = await getDocs(q);
+    const list: GameMatchHistoryItem[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data() as Record<string, unknown>;
+      const rawGameId = String(d.gameId || '') as GameId;
+      if (!GAME_IDS.includes(rawGameId)) return;
+      const tier =
+        d.performanceTier === 'gold' || d.performanceTier === 'silver'
+          ? d.performanceTier
+          : 'bronze';
+      list.push({
+        id: String(d.matchId || docSnap.id).slice(0, 64),
+        gameId: rawGameId,
+        gameName:
+          typeof d.gameName === 'string' && d.gameName.trim().length > 0
+            ? d.gameName.trim().slice(0, 64)
+            : GAME_DISPLAY_META[rawGameId].name,
+        score: safeInt(d.score, 0, 10000000, 0),
+        stageReached: safeInt(d.stageReached, 1, 999, 1),
+        durationSec: safeInt(d.durationSec, 0, 86400, 0),
+        coinsEarned: safeInt(d.coinsEarned, 0, 1000000, 0),
+        performanceTier: tier,
+        playedAtMs: safeInt(d.playedAtMs, 0, 9999999999999, Date.now()),
+      });
+    });
+    list.sort((a, b) => b.playedAtMs - a.playedAtMs);
+    return list.slice(0, 30);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveMatchHistoryItemCloud(
+  uid: string,
+  item: GameMatchHistoryItem
+): Promise<void> {
+  if (!GAME_IDS.includes(item.gameId)) return;
+  const playedAtMs = safeInt(item.playedAtMs, 0, 9999999999999, Date.now());
+  const matchId = sanitizeMatchId(item.id, playedAtMs);
+  const path = `users/${uid}/matchHistory/${matchId}`;
+  const ref = doc(db, 'users', uid, 'matchHistory', matchId);
+
+  try {
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) return;
+  } catch {
+    // Proceed to create attempt
+  }
+
+  const tier: 'bronze' | 'silver' | 'gold' =
+    item.performanceTier === 'gold' || item.performanceTier === 'silver'
+      ? item.performanceTier
+      : 'bronze';
+  const safeName =
+    typeof item.gameName === 'string' && item.gameName.trim().length > 0
+      ? item.gameName.trim().slice(0, 64)
+      : GAME_DISPLAY_META[item.gameId].name;
+
+  try {
+    await setDoc(ref, {
+      ownerId: uid,
+      matchId,
+      gameId: item.gameId,
+      gameName: safeName,
+      score: safeInt(item.score, 0, 10000000, 0),
+      stageReached: safeInt(item.stageReached, 1, 999, 1),
+      durationSec: safeInt(item.durationSec, 0, 86400, 0),
+      coinsEarned: safeInt(item.coinsEarned, 0, 1000000, 0),
+      performanceTier: tier,
+      playedAtMs,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function loadRankingRewardsCloud(
+  uid: string
+): Promise<RankingRewardsState | null> {
+  const path = `users/${uid}/private/rankingRewards`;
+  const ref = doc(db, 'users', uid, 'private', 'rankingRewards');
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return null;
+    const d = snap.data() as Record<string, unknown>;
+    return normalizeRankingRewardsState(uid, {
+      ...(d as Partial<RankingRewardsState>),
+      updatedAtMs:
+        (d.updatedAt as { toMillis?: () => number } | undefined)?.toMillis?.() ??
+        Date.now(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function saveRankingRewardsCloud(
+  uid: string,
+  state: RankingRewardsState
+): Promise<RankingRewardsState> {
+  const path = `users/${uid}/private/rankingRewards`;
+  const ref = doc(db, 'users', uid, 'private', 'rankingRewards');
+  const norm = normalizeRankingRewardsState(uid, state);
+
+  let exists = false;
+  try {
+    const snap = await getDoc(ref);
+    exists = snap.exists();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+
+  if (!exists) {
+    try {
+      await setDoc(ref, {
+        ownerId: uid,
+        claimedTiers: norm.claimedTiers,
+        totalPrizeCoins: norm.totalPrizeCoins,
+        congratulatedNotices: norm.congratulatedNotices,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  } else {
+    try {
+      await updateDoc(ref, {
+        claimedTiers: norm.claimedTiers,
+        totalPrizeCoins: norm.totalPrizeCoins,
+        congratulatedNotices: norm.congratulatedNotices,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+  }
+
+  return {
+    ...norm,
+    updatedAtMs: Date.now(),
+  };
+}
+
