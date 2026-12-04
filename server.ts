@@ -43,6 +43,7 @@ import {
   syncPushSubscriptionState,
   upsertPushSubscription,
 } from './api/push/pushManager.ts';
+import { registerSpotifyRoutes } from './api/spotify/spotifyRoutes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -822,6 +823,8 @@ async function startServer() {
     }
     res.json({ ok: true });
   });
+
+  registerSpotifyRoutes(app);
 
   let viteServer: { close: () => Promise<void> } | null = null;
   if (!IS_PROD) {

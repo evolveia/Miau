@@ -426,6 +426,149 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidWalletSummary(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'playerName', 'email', 'currentCoins', 'baselineCoins',
+          'totalEarned', 'totalSpent', 'highestCoins', 'level', 'xp',
+          'totalScore', 'bestStage', 'overallRank', 'lastPlatform',
+          'lastAuthMethod', 'updatedAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'playerName', 'email', 'currentCoins', 'baselineCoins',
+          'totalEarned', 'totalSpent', 'highestCoins', 'level', 'xp',
+          'totalScore', 'bestStage', 'overallRank', 'lastPlatform',
+          'lastAuthMethod', 'updatedAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() <= 128 && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.playerName is string && data.playerName.size() <= 80
+        && data.email is string && data.email.size() <= 160
+        && data.currentCoins is int && data.currentCoins >= 0 && data.currentCoins <= 10000000
+        && data.baselineCoins is int && data.baselineCoins >= 0 && data.baselineCoins <= 10000000
+        && data.totalEarned is int && data.totalEarned >= 0 && data.totalEarned <= 50000000
+        && data.totalSpent is int && data.totalSpent >= 0 && data.totalSpent <= 50000000
+        && data.highestCoins is int && data.highestCoins >= 0 && data.highestCoins <= 10000000
+        && data.level is int && data.level >= 1 && data.level <= 999
+        && data.xp is int && data.xp >= 0 && data.xp <= 100000
+        && data.totalScore is int && data.totalScore >= 0 && data.totalScore <= 50000000
+        && data.bestStage is int && data.bestStage >= 1 && data.bestStage <= 999
+        && data.overallRank is int && data.overallRank >= 0 && data.overallRank <= 100000
+        && data.lastPlatform is string && data.lastPlatform in ['web', 'pwa_app']
+        && data.lastAuthMethod is string && data.lastAuthMethod in ['google', 'email_password', 'email_register', 'local']
+        && data.updatedAtMs is int && data.updatedAtMs >= 0 && data.updatedAtMs <= 9999999999999
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCoinLedgerEntry(data, userId, txId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'kind', 'category', 'amount', 'balanceAfter',
+          'description', 'platform', 'authMethod', 'createdAtMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'kind', 'category', 'amount', 'balanceAfter',
+          'description', 'platform', 'authMethod', 'createdAtMs', 'createdAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 64 && data.id == txId
+        && data.ownerId is string && data.ownerId.size() <= 128 && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.kind is string && data.kind in ['earn', 'spend']
+        && data.category is string && data.category in [
+          'minigame', 'education', 'care', 'bath', 'routine', 'mission',
+          'achievement', 'level_up', 'ranking_prize', 'shop_item',
+          'food', 'consumable', 'migration'
+        ]
+        && data.amount is int && data.amount >= 1 && data.amount <= 10000000
+        && data.balanceAfter is int && data.balanceAfter >= 0 && data.balanceAfter <= 10000000
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 140
+        && data.platform is string && data.platform in ['web', 'pwa_app']
+        && data.authMethod is string && data.authMethod in ['google', 'email_password', 'email_register', 'local']
+        && data.createdAtMs is int && data.createdAtMs >= 0 && data.createdAtMs <= 9999999999999
+        && data.createdAt is timestamp;
+    }
+
+    function isValidProgressionLogEntry(data, userId, entryId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'kind', 'title', 'detail', 'level', 'xp',
+          'platform', 'authMethod', 'createdAtMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'kind', 'title', 'detail', 'level', 'xp',
+          'gameId', 'score', 'stage', 'overallRank',
+          'platform', 'authMethod', 'createdAtMs', 'createdAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 64 && data.id == entryId
+        && data.ownerId is string && data.ownerId.size() <= 128 && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.kind is string && data.kind in ['level_up', 'score_record', 'stage_up', 'ranking_milestone']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
+        && data.detail is string && data.detail.size() >= 1 && data.detail.size() <= 160
+        && data.level is int && data.level >= 1 && data.level <= 999
+        && data.xp is int && data.xp >= 0 && data.xp <= 100000
+        && (!('gameId' in data) || (data.gameId is string && data.gameId in ['fish', 'memory', 'escape', 'galaxy', 'pacmiau', 'maze']))
+        && (!('score' in data) || (data.score is int && data.score >= 0 && data.score <= 50000000))
+        && (!('stage' in data) || (data.stage is int && data.stage >= 1 && data.stage <= 999))
+        && (!('overallRank' in data) || (data.overallRank is int && data.overallRank >= 1 && data.overallRank <= 100000))
+        && data.platform is string && data.platform in ['web', 'pwa_app']
+        && data.authMethod is string && data.authMethod in ['google', 'email_password', 'email_register', 'local']
+        && data.createdAtMs is int && data.createdAtMs >= 0 && data.createdAtMs <= 9999999999999
+        && data.createdAt is timestamp;
+    }
+
+    function isValidVaultId(vaultId) {
+      return vaultId is string && vaultId.size() == 64 && vaultId.matches('^[a-f0-9]{64}$');
+    }
+
+    function isAuthorizedVaultActor(data) {
+      return isVerifiedOrEmailUser()
+        && ('email' in request.auth.token)
+        && request.auth.token.email is string
+        && (
+          data.verifiedEmail == request.auth.token.email
+          || ('authEmail' in data && data.authEmail is string && data.authEmail == request.auth.token.email)
+        )
+        && (
+          request.auth.token.email_verified == true
+          || data.primaryOwnerId == request.auth.uid
+        );
+    }
+
+    function isValidAccountEmailVault(data) {
+      return data.keys().hasAll([
+          'verifiedEmail', 'primaryOwnerId', 'playerName', 'petName',
+          'coins', 'baselineCoins', 'totalEarned', 'totalSpent',
+          'level', 'xp', 'ownedItems', 'unlockedAchievements',
+          'progress', 'gameRecords', 'lastPlatform', 'lastAuthMethod',
+          'updatedAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'verifiedEmail', 'authEmail', 'primaryOwnerId', 'playerName', 'petName',
+          'coins', 'baselineCoins', 'totalEarned', 'totalSpent',
+          'level', 'xp', 'ownedItems', 'unlockedAchievements',
+          'progress', 'gameRecords', 'lastPlatform', 'lastAuthMethod',
+          'updatedAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.verifiedEmail is string && data.verifiedEmail.size() >= 3 && data.verifiedEmail.size() <= 160
+        && (!('authEmail' in data) || (data.authEmail is string && data.authEmail.size() <= 160))
+        && data.primaryOwnerId is string && data.primaryOwnerId.size() >= 1 && data.primaryOwnerId.size() <= 128
+        && data.playerName is string && data.playerName.size() <= 80
+        && data.petName is string && data.petName.size() >= 1 && data.petName.size() <= 32
+        && data.coins is int && data.coins >= 0 && data.coins <= 10000000
+        && data.baselineCoins is int && data.baselineCoins >= 0 && data.baselineCoins <= 10000000
+        && data.totalEarned is int && data.totalEarned >= 0 && data.totalEarned <= 50000000
+        && data.totalSpent is int && data.totalSpent >= 0 && data.totalSpent <= 50000000
+        && data.level is int && data.level >= 1 && data.level <= 999
+        && data.xp is int && data.xp >= 0 && data.xp <= 100000
+        && data.ownedItems is list && data.ownedItems.size() >= 1 && data.ownedItems.size() <= 50
+        && data.ownedItems[0] is string && data.ownedItems[0].size() <= 64
+        && data.unlockedAchievements is list && data.unlockedAchievements.size() <= 50
+        && (data.unlockedAchievements.size() == 0 || (data.unlockedAchievements[0] is string && data.unlockedAchievements[0].size() <= 64))
+        && isValidProgress(data.progress)
+        && isValidGameRecords(data.gameRecords)
+        && data.lastPlatform is string && data.lastPlatform in ['web', 'pwa_app']
+        && data.lastAuthMethod is string && data.lastAuthMethod in ['google', 'email_password', 'email_register', 'local']
+        && data.updatedAtMs is int && data.updatedAtMs >= 0 && data.updatedAtMs <= 9999999999999
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidUserUpdateKeys() {
       return incoming().diff(existing()).affectedKeys().hasOnly([
         'petName', 'coins', 'level', 'xp',
@@ -479,7 +622,6 @@ service cloud.firestore {
       allow update: if isValidId(userId)
         && isOwner(userId)
         && isValidUserPetProfile(incoming(), userId)
-        && (!('ownerId' in existing()) || !(existing().ownerId is string) || existing().ownerId != userId || incoming().ownerId == existing().ownerId)
         && (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt)
         && incoming().updatedAt == request.time
         && (
@@ -491,7 +633,7 @@ service cloud.firestore {
       match /private/{docId} {
         allow get: if isValidId(userId)
           && isValidId(docId)
-          && (docId == 'info' || docId == 'profile' || docId == 'parental' || docId == 'memory' || docId == 'rankingRewards')
+          && (docId == 'info' || docId == 'profile' || docId == 'parental' || docId == 'memory' || docId == 'rankingRewards' || docId == 'wallet')
           && isOwner(userId);
         allow list: if false;
         allow create: if isValidId(userId)
@@ -505,6 +647,7 @@ service cloud.firestore {
             || (docId == 'parental' && isValidParentalConfig(incoming(), userId))
             || (docId == 'memory' && isValidAffectiveMemory(incoming(), userId))
             || (docId == 'rankingRewards' && isValidRankingRewards(incoming(), userId))
+            || (docId == 'wallet' && isValidWalletSummary(incoming(), userId))
           );
         allow update: if isValidId(userId)
           && isValidId(docId)
@@ -550,10 +693,20 @@ service cloud.firestore {
                 'updatedAt'
               ])
             )
+            || (
+              docId == 'wallet'
+              && isValidWalletSummary(incoming(), userId)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'playerName', 'email', 'currentCoins', 'baselineCoins',
+                'totalEarned', 'totalSpent', 'highestCoins', 'level', 'xp',
+                'totalScore', 'bestStage', 'overallRank', 'lastPlatform',
+                'lastAuthMethod', 'updatedAtMs', 'updatedAt'
+              ])
+            )
           );
         allow delete: if isValidId(userId)
           && isValidId(docId)
-          && (docId == 'info' || docId == 'profile' || docId == 'parental' || docId == 'memory' || docId == 'rankingRewards')
+          && (docId == 'info' || docId == 'profile' || docId == 'parental' || docId == 'memory' || docId == 'rankingRewards' || docId == 'wallet')
           && isOwner(userId);
       }
 
@@ -597,6 +750,50 @@ service cloud.firestore {
         allow update: if false;
         allow delete: if isValidId(userId)
           && isValidId(matchId)
+          && isOwner(userId)
+          && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+      }
+
+      match /coinLedger/{txId} {
+        allow get: if isValidId(userId)
+          && isValidId(txId)
+          && isOwner(userId)
+          && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(txId)
+          && isOwner(userId)
+          && isValidCoinLedgerEntry(incoming(), userId, txId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+        allow update: if false;
+        allow delete: if isValidId(userId)
+          && isValidId(txId)
+          && isOwner(userId)
+          && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+      }
+
+      match /progressionLog/{entryId} {
+        allow get: if isValidId(userId)
+          && isValidId(entryId)
+          && isOwner(userId)
+          && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(entryId)
+          && isOwner(userId)
+          && isValidProgressionLogEntry(incoming(), userId, entryId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+        allow update: if false;
+        allow delete: if isValidId(userId)
+          && isValidId(entryId)
           && isOwner(userId)
           && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
       }
@@ -684,6 +881,38 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/users/$(userId))
           && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
       }
+    }
+
+    match /accountVaults/{vaultId} {
+      allow get: if isValidVaultId(vaultId)
+        && isVerifiedOrEmailUser()
+        && ('email' in request.auth.token)
+        && request.auth.token.email is string
+        && (
+          resource == null
+          || isAuthorizedVaultActor(existing())
+        );
+      allow list: if false;
+      allow create: if isValidVaultId(vaultId)
+        && isValidAccountEmailVault(incoming())
+        && isAuthorizedVaultActor(incoming())
+        && incoming().primaryOwnerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidVaultId(vaultId)
+        && isAuthorizedVaultActor(existing())
+        && isValidAccountEmailVault(incoming())
+        && incoming().verifiedEmail == existing().verifiedEmail
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'authEmail', 'primaryOwnerId', 'playerName', 'petName',
+          'coins', 'baselineCoins', 'totalEarned', 'totalSpent',
+          'level', 'xp', 'ownedItems', 'unlockedAchievements',
+          'progress', 'gameRecords', 'lastPlatform', 'lastAuthMethod',
+          'updatedAtMs', 'updatedAt'
+        ]);
+      allow delete: if false;
     }
 
     match /rankings/{userId} {

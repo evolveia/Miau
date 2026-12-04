@@ -1,15 +1,19 @@
 import { initializeApp } from 'firebase/app';
 import {
+  EmailAuthProvider,
   GoogleAuthProvider,
   User,
   createUserWithEmailAndPassword,
   getAuth,
+  linkWithCredential,
+  linkWithPopup,
   onAuthStateChanged,
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  updateProfile,
 } from 'firebase/auth';
 import {
   addDoc,
@@ -36,13 +40,17 @@ import {
   getTodayDateKey,
 } from '../constants';
 import type {
+  AccountEmailVault,
+  AccountWalletSummary,
   AffectiveMemoryProfile,
   ChatMessage,
+  CoinLedgerEntry,
   DailyRoutineState,
   GameId,
   GameMatchHistoryItem,
   GameStatsRecord,
   MiauMood,
+  ProgressionLogEntry,
   RankingEntry,
   RankingRewardsState,
   SchoolingLevel,
@@ -57,6 +65,15 @@ import {
 } from './parentalControlService';
 import { GAME_DISPLAY_META, GAME_IDS } from './playerProgressSyncService';
 import { normalizeRankingRewardsState } from './rankingRewardService';
+import {
+  computeEmailVaultId,
+  mergeCoinLedgerLists,
+  mergeProgressionLogs,
+  normalizeAccountEmailVault,
+  normalizeCoinLedgerEntry,
+  normalizeProgressionLogEntry,
+  normalizeWalletSummary,
+} from './walletLedgerService';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -153,10 +170,54 @@ export async function signInWithEmail(
 
 export async function registerWithEmail(
   email: string,
-  password: string
+  password: string,
+  fullName?: string
 ): Promise<User> {
   const result = await createUserWithEmailAndPassword(auth, email, password);
+  const cleanName = typeof fullName === 'string' ? fullName.trim().slice(0, 80) : '';
+  if (cleanName) {
+    await updateProfile(result.user, { displayName: cleanName }).catch(() => undefined);
+  }
   void sendEmailVerification(result.user).catch(() => undefined);
+  return result.user;
+}
+
+export function getAuthProviderSummary(user: User | null): {
+  hasGoogle: boolean;
+  hasPassword: boolean;
+  providers: string[];
+  email: string;
+  emailVerified: boolean;
+} {
+  const providers =
+    user?.providerData?.map((p) => p.providerId).filter(Boolean) || [];
+  return {
+    hasGoogle: providers.includes('google.com'),
+    hasPassword: providers.includes('password'),
+    providers,
+    email: user?.email || '',
+    emailVerified: Boolean(user?.emailVerified),
+  };
+}
+
+export async function linkEmailPasswordToCurrentUser(
+  email: string,
+  password: string
+): Promise<User> {
+  if (!auth.currentUser) {
+    throw new Error('Faça login antes de vincular um método de acesso.');
+  }
+  const cleanEmail = email.trim();
+  const cred = EmailAuthProvider.credential(cleanEmail, password);
+  const result = await linkWithCredential(auth.currentUser, cred);
+  return result.user;
+}
+
+export async function linkGoogleToCurrentUser(): Promise<User> {
+  if (!auth.currentUser) {
+    throw new Error('Faça login antes de vincular sua conta Google.');
+  }
+  const result = await linkWithPopup(auth.currentUser, googleProvider);
   return result.user;
 }
 
@@ -165,6 +226,18 @@ export function formatFirebaseAuthError(error: unknown): string {
   const msg = error instanceof Error ? error.message : String(error || '');
   if (code === 'auth/email-already-in-use' || msg.includes('email-already-in-use')) {
     return 'Este e-mail já está cadastrado. Use a aba "Entrar" com sua senha.';
+  }
+  if (code === 'auth/credential-already-in-use' || msg.includes('credential-already-in-use')) {
+    return 'Esta credencial já pertence a outra conta do Miau.';
+  }
+  if (code === 'auth/provider-already-linked' || msg.includes('provider-already-linked')) {
+    return 'Este método de acesso já está vinculado à sua conta.';
+  }
+  if (code === 'auth/requires-recent-login' || msg.includes('requires-recent-login')) {
+    return 'Por segurança, entre novamente na sua conta antes de vincular um novo acesso.';
+  }
+  if (code === 'auth/popup-closed-by-user' || msg.includes('popup-closed-by-user')) {
+    return 'A janela de login Google foi fechada antes de concluir.';
   }
   if (code === 'auth/weak-password' || msg.includes('weak-password')) {
     return 'Escolha uma senha mais forte com pelo menos 6 caracteres.';
@@ -847,8 +920,16 @@ async function updateUserDocWithLegacyRepair(
               const dr = repaired.dailyRoutine as
                 | { dateKey?: unknown; completedSlots?: unknown }
                 | undefined;
+              const repairedDiag = diagnoseUserDocMismatch(
+                {
+                  ...repaired,
+                  createdAt: raw?.createdAt ?? repaired.createdAt,
+                  updatedAt: raw?.updatedAt ?? repaired.updatedAt,
+                },
+                uid
+              );
               const meta = raw
-                ? `petLen=${typeof raw.petName === 'string' ? raw.petName.length : -1},owned0=${Array.isArray(raw.ownedItems) ? String(raw.ownedItems[0] ?? '').length : -1},ownedN=${Array.isArray(raw.ownedItems) ? raw.ownedItems.length : -1},coinsInt=${Number.isInteger(raw.coins)},lvlInt=${Number.isInteger(raw.level)},xpInt=${Number.isInteger(raw.xp)},achN=${Array.isArray(repaired.unlockedAchievements) ? repaired.unlockedAchievements.length : -1},routine=${String(dr?.dateKey || '')}:${Array.isArray(dr?.completedSlots) ? dr.completedSlots.length : -1},gamesN=${repaired.gameRecords && typeof repaired.gameRecords === 'object' ? Object.keys(repaired.gameRecords).length : -1},rawCreated=${isFirestoreTimestamp(raw.createdAt)},diff=${diffKeys.join('+')}`
+                ? `petLen=${typeof raw.petName === 'string' ? raw.petName.length : -1},owned0=${Array.isArray(raw.ownedItems) ? String(raw.ownedItems[0] ?? '').length : -1},ownedN=${Array.isArray(raw.ownedItems) ? raw.ownedItems.length : -1},coinsInt=${Number.isInteger(raw.coins)},lvlInt=${Number.isInteger(raw.level)},xpInt=${Number.isInteger(raw.xp)},achN=${Array.isArray(repaired.unlockedAchievements) ? repaired.unlockedAchievements.length : -1},routine=${String(dr?.dateKey || '')}:${Array.isArray(dr?.completedSlots) ? dr.completedSlots.length : -1},gamesN=${repaired.gameRecords && typeof repaired.gameRecords === 'object' ? Object.keys(repaired.gameRecords).length : -1},rawCreated=${isFirestoreTimestamp(raw.createdAt)},repDiag=${repairedDiag},diff=${diffKeys.join('+')}`
                 : 'noRaw';
               const setErrMsg =
                 setDocErr instanceof Error ? setDocErr.message : String(setDocErr);
@@ -1630,5 +1711,349 @@ export async function saveRankingRewardsCloud(
     ...norm,
     updatedAtMs: Date.now(),
   };
+}
+
+export async function loadWalletSummaryCloud(
+  uid: string
+): Promise<AccountWalletSummary | null> {
+  const path = `users/${uid}/private/wallet`;
+  const ref = doc(db, 'users', uid, 'private', 'wallet');
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return null;
+    const d = snap.data() as Record<string, unknown>;
+    return normalizeWalletSummary(uid, {
+      ...(d as Partial<AccountWalletSummary>),
+      updatedAtMs:
+        safeInt(d.updatedAtMs, 0, 9999999999999, 0) ||
+        (d.updatedAt as { toMillis?: () => number } | undefined)?.toMillis?.() ||
+        Date.now(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function saveWalletSummaryCloud(
+  uid: string,
+  summary: AccountWalletSummary
+): Promise<AccountWalletSummary> {
+  const path = `users/${uid}/private/wallet`;
+  const ref = doc(db, 'users', uid, 'private', 'wallet');
+  const norm = normalizeWalletSummary(uid, summary);
+
+  let exists = false;
+  try {
+    const snap = await getDoc(ref);
+    exists = snap.exists();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+
+  if (!exists) {
+    try {
+      await setDoc(ref, {
+        ownerId: uid,
+        playerName: norm.playerName,
+        email: norm.email,
+        currentCoins: norm.currentCoins,
+        baselineCoins: norm.baselineCoins,
+        totalEarned: norm.totalEarned,
+        totalSpent: norm.totalSpent,
+        highestCoins: norm.highestCoins,
+        level: norm.level,
+        xp: norm.xp,
+        totalScore: norm.totalScore,
+        bestStage: norm.bestStage,
+        overallRank: norm.overallRank,
+        lastPlatform: norm.lastPlatform,
+        lastAuthMethod: norm.lastAuthMethod,
+        updatedAtMs: norm.updatedAtMs,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  } else {
+    try {
+      await updateDoc(ref, {
+        playerName: norm.playerName,
+        email: norm.email,
+        currentCoins: norm.currentCoins,
+        baselineCoins: norm.baselineCoins,
+        totalEarned: norm.totalEarned,
+        totalSpent: norm.totalSpent,
+        highestCoins: norm.highestCoins,
+        level: norm.level,
+        xp: norm.xp,
+        totalScore: norm.totalScore,
+        bestStage: norm.bestStage,
+        overallRank: norm.overallRank,
+        lastPlatform: norm.lastPlatform,
+        lastAuthMethod: norm.lastAuthMethod,
+        updatedAtMs: norm.updatedAtMs,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+  }
+
+  return norm;
+}
+
+export async function loadCoinLedgerCloud(uid: string): Promise<CoinLedgerEntry[]> {
+  const path = `users/${uid}/coinLedger`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'coinLedger'),
+      where('ownerId', '==', uid),
+      limit(80)
+    );
+    const snap = await getDocs(q);
+    const list: CoinLedgerEntry[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data() as Record<string, unknown>;
+      list.push(
+        normalizeCoinLedgerEntry(uid, {
+          ...(d as Partial<CoinLedgerEntry>),
+          id: docSnap.id,
+          createdAtMs:
+            safeInt(d.createdAtMs, 0, 9999999999999, 0) ||
+            (d.createdAt as { toMillis?: () => number } | undefined)?.toMillis?.() ||
+            Date.now(),
+        })
+      );
+    });
+    return mergeCoinLedgerLists(uid, [list]);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveCoinLedgerEntryCloud(
+  uid: string,
+  entry: CoinLedgerEntry
+): Promise<void> {
+  const norm = normalizeCoinLedgerEntry(uid, entry);
+  const path = `users/${uid}/coinLedger/${norm.id}`;
+  const ref = doc(db, 'users', uid, 'coinLedger', norm.id);
+  try {
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) return;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+  try {
+    await setDoc(ref, {
+      id: norm.id,
+      ownerId: uid,
+      kind: norm.kind,
+      category: norm.category,
+      amount: norm.amount,
+      balanceAfter: norm.balanceAfter,
+      description: norm.description,
+      platform: norm.platform,
+      authMethod: norm.authMethod,
+      createdAtMs: norm.createdAtMs,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function loadProgressionLogCloud(
+  uid: string
+): Promise<ProgressionLogEntry[]> {
+  const path = `users/${uid}/progressionLog`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'progressionLog'),
+      where('ownerId', '==', uid),
+      limit(60)
+    );
+    const snap = await getDocs(q);
+    const list: ProgressionLogEntry[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data() as Record<string, unknown>;
+      list.push(
+        normalizeProgressionLogEntry(uid, {
+          ...(d as Partial<ProgressionLogEntry>),
+          id: docSnap.id,
+          createdAtMs:
+            safeInt(d.createdAtMs, 0, 9999999999999, 0) ||
+            (d.createdAt as { toMillis?: () => number } | undefined)?.toMillis?.() ||
+            Date.now(),
+        })
+      );
+    });
+    return mergeProgressionLogs(uid, [list]);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveProgressionLogEntryCloud(
+  uid: string,
+  entry: ProgressionLogEntry
+): Promise<void> {
+  const norm = normalizeProgressionLogEntry(uid, entry);
+  const path = `users/${uid}/progressionLog/${norm.id}`;
+  const ref = doc(db, 'users', uid, 'progressionLog', norm.id);
+  try {
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) return;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+  const payload: Record<string, unknown> = {
+    id: norm.id,
+    ownerId: uid,
+    kind: norm.kind,
+    title: norm.title,
+    detail: norm.detail,
+    level: norm.level,
+    xp: norm.xp,
+    platform: norm.platform,
+    authMethod: norm.authMethod,
+    createdAtMs: norm.createdAtMs,
+    createdAt: serverTimestamp(),
+  };
+  if (norm.gameId) payload.gameId = norm.gameId;
+  if (typeof norm.score === 'number') payload.score = norm.score;
+  if (typeof norm.stage === 'number') payload.stage = norm.stage;
+  if (typeof norm.overallRank === 'number') payload.overallRank = norm.overallRank;
+
+  try {
+    await setDoc(ref, payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function loadAccountEmailVaultCloud(
+  email: string
+): Promise<AccountEmailVault | null> {
+  const cleanEmail = (email || '').trim().toLowerCase();
+  if (!cleanEmail || !cleanEmail.includes('@')) return null;
+  const vaultId = computeEmailVaultId(cleanEmail);
+  const path = `accountVaults/${vaultId}`;
+  const ref = doc(db, 'accountVaults', vaultId);
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return null;
+    const d = snap.data() as Record<string, unknown>;
+    return normalizeAccountEmailVault({
+      ...(d as Partial<AccountEmailVault>),
+      verifiedEmail: String(d.verifiedEmail || cleanEmail),
+      updatedAtMs:
+        safeInt(d.updatedAtMs, 0, 9999999999999, 0) ||
+        (d.updatedAt as { toMillis?: () => number } | undefined)?.toMillis?.() ||
+        Date.now(),
+    });
+  } catch (error) {
+    // If an unverified password user signs in before verifying email while an existing verified Google vault sits at this ID,
+    // allow safe continuation without failing boot; verified users always pass rules.
+    const code = (error as { code?: string })?.code || '';
+    if (
+      (code === 'permission-denied' || String(error).includes('permissions')) &&
+      auth.currentUser &&
+      !auth.currentUser.emailVerified
+    ) {
+      return null;
+    }
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function saveAccountEmailVaultCloud(
+  vault: AccountEmailVault
+): Promise<AccountEmailVault> {
+  const norm = normalizeAccountEmailVault(vault);
+  const vaultId = computeEmailVaultId(norm.verifiedEmail);
+  const path = `accountVaults/${vaultId}`;
+  const ref = doc(db, 'accountVaults', vaultId);
+
+  let exists = false;
+  try {
+    const snap = await getDoc(ref);
+    exists = snap.exists();
+  } catch (error) {
+    const code = (error as { code?: string })?.code || '';
+    if (
+      (code === 'permission-denied' || String(error).includes('permissions')) &&
+      auth.currentUser &&
+      !auth.currentUser.emailVerified
+    ) {
+      return norm;
+    }
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+
+  const exactAuthEmail = (
+    auth.currentUser?.email ||
+    norm.authEmail ||
+    norm.verifiedEmail
+  )
+    .trim()
+    .slice(0, 160);
+
+  if (!exists) {
+    try {
+      await setDoc(ref, {
+        verifiedEmail: norm.verifiedEmail,
+        authEmail: exactAuthEmail,
+        primaryOwnerId: norm.primaryOwnerId,
+        playerName: norm.playerName,
+        petName: norm.petName,
+        coins: norm.coins,
+        baselineCoins: norm.baselineCoins,
+        totalEarned: norm.totalEarned,
+        totalSpent: norm.totalSpent,
+        level: norm.level,
+        xp: norm.xp,
+        ownedItems: norm.ownedItems,
+        unlockedAchievements: norm.unlockedAchievements,
+        progress: norm.progress,
+        gameRecords: norm.gameRecords,
+        lastPlatform: norm.lastPlatform,
+        lastAuthMethod: norm.lastAuthMethod,
+        updatedAtMs: norm.updatedAtMs,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  } else {
+    try {
+      await updateDoc(ref, {
+        authEmail: exactAuthEmail,
+        primaryOwnerId: norm.primaryOwnerId,
+        playerName: norm.playerName,
+        petName: norm.petName,
+        coins: norm.coins,
+        baselineCoins: norm.baselineCoins,
+        totalEarned: norm.totalEarned,
+        totalSpent: norm.totalSpent,
+        level: norm.level,
+        xp: norm.xp,
+        ownedItems: norm.ownedItems,
+        unlockedAchievements: norm.unlockedAchievements,
+        progress: norm.progress,
+        gameRecords: norm.gameRecords,
+        lastPlatform: norm.lastPlatform,
+        lastAuthMethod: norm.lastAuthMethod,
+        updatedAtMs: norm.updatedAtMs,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+  }
+
+  return norm;
 }
 

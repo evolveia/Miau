@@ -264,3 +264,185 @@ describe('Agenda e Despertador do Miau', () => {
     );
   });
 });
+
+import type { Request } from 'express';
+import { resolveSpotifyRedirectUri } from '../api/spotify/spotifyRoutes';
+import {
+  createDefaultSpotifyMusicConfig,
+  isAllowedOAuthMessageOrigin,
+} from '../src/services/spotifyMusicService';
+import { renderTopAudioDropdownHtml } from '../src/ui/components/TopAudioMenu';
+import { renderSpotifyMusicModalHtml } from '../src/ui/modals/SpotifyMusicModal';
+
+describe('Spotify OAuth e Menu Superior de Áudio', () => {
+  test('isAllowedOAuthMessageOrigin aceita origens autorizadas e rejeita domínios estranhos', () => {
+    assert.equal(
+      isAllowedOAuthMessageOrigin(
+        'https://ais-dev-ut2qpnagl7anrwreyl65as-277512564730.us-west2.run.app'
+      ),
+      true
+    );
+    assert.equal(
+      isAllowedOAuthMessageOrigin(
+        'https://ais-pre-ut2qpnagl7anrwreyl65as-277512564730.us-west2.run.app'
+      ),
+      true
+    );
+    assert.equal(isAllowedOAuthMessageOrigin('http://localhost:3000'), true);
+    assert.equal(isAllowedOAuthMessageOrigin('https://evil.example.com'), false);
+    assert.equal(isAllowedOAuthMessageOrigin(''), false);
+  });
+
+  test('resolveSpotifyRedirectUri valida origin permitido, rejeita falso e respeita APP_URL', () => {
+    const prevAppUrl = process.env.APP_URL;
+    try {
+      delete process.env.APP_URL;
+      const fakeReq = {
+        headers: {
+          'x-forwarded-host':
+            'ais-dev-ut2qpnagl7anrwreyl65as-277512564730.us-west2.run.app',
+          'x-forwarded-proto': 'https',
+        },
+        get: () => 'localhost:3000',
+      } as unknown as Request;
+
+      assert.equal(
+        resolveSpotifyRedirectUri(
+          fakeReq,
+          'https://ais-pre-ut2qpnagl7anrwreyl65as-277512564730.us-west2.run.app'
+        ),
+        'https://ais-pre-ut2qpnagl7anrwreyl65as-277512564730.us-west2.run.app/api/spotify/callback'
+      );
+
+      // Origem maliciosa deve ser ignorada e cair no forwarded-host seguro
+      assert.equal(
+        resolveSpotifyRedirectUri(fakeReq, 'https://evil.attacker.com'),
+        'https://ais-dev-ut2qpnagl7anrwreyl65as-277512564730.us-west2.run.app/api/spotify/callback'
+      );
+
+      process.env.APP_URL =
+        'https://ais-dev-ut2qpnagl7anrwreyl65as-277512564730.us-west2.run.app/';
+      assert.equal(
+        resolveSpotifyRedirectUri(fakeReq),
+        'https://ais-dev-ut2qpnagl7anrwreyl65as-277512564730.us-west2.run.app/api/spotify/callback'
+      );
+    } finally {
+      if (prevAppUrl === undefined) {
+        delete process.env.APP_URL;
+      } else {
+        process.env.APP_URL = prevAppUrl;
+      }
+    }
+  });
+
+  test('renderTopAudioDropdownHtml oferece bloquear áudio ambiente e usar Spotify com Play/Pause', () => {
+    const cfg = createDefaultSpotifyMusicConfig('u1');
+    const html = renderTopAudioDropdownHtml({
+      soundEnabled: true,
+      config: cfg,
+      effective: evaluateEffectivePlayback(cfg, 'room'),
+      authState: {
+        checked: true,
+        configured: true,
+        connected: true,
+        connecting: false,
+        loadingLibrary: false,
+        redirectUri: '',
+        profile: {
+          id: 'sp_1',
+          displayName: 'Sandro',
+          email: 'evolve.eia@gmail.com',
+          product: 'premium',
+          avatarUrl: '',
+        },
+        authError: '',
+        sdkReady: true,
+        sdkDeviceId: 'dev_1',
+        playbackNotice: '',
+      },
+      library: {
+        playlists: [
+          {
+            id: 'pl1',
+            uri: 'spotify:playlist:1234567890abcd',
+            name: 'Favoritas Miau',
+            ownerName: 'Sandro',
+            trackCount: 12,
+            imageUrl: '',
+            externalUrl: 'https://open.spotify.com/playlist/1234567890abcd',
+          },
+        ],
+        likedTracks: [
+          {
+            id: 'tr1',
+            uri: 'spotify:track:1234567890abcd',
+            name: 'Lofi do Gatinho',
+            artist: 'Miau Beats',
+            album: 'Chill',
+            imageUrl: '',
+            durationMs: 125000,
+            previewUrl: null,
+            externalUrl: 'https://open.spotify.com/track/1234567890abcd',
+          },
+        ],
+        recentTracks: [],
+        activePlaylistId: '',
+        activePlaylistTracks: [],
+        searchQuery: '',
+        searchTracks: [],
+        searchPlaylists: [],
+        searching: false,
+      },
+    });
+
+    assert.ok(html.includes('Bloquear áudio ambiente'));
+    assert.ok(html.includes('Dar Play'));
+    assert.ok(html.includes('Spotify • Sandro'));
+    assert.ok(html.includes('Lofi do Gatinho'));
+    assert.ok(html.includes('Favoritas Miau'));
+  });
+
+  test('renderSpotifyMusicModalHtml renderiza botão OAuth desconectado e catálogo conectado', () => {
+    const cfg = createDefaultSpotifyMusicConfig('u2');
+    const disconnectedHtml = renderSpotifyMusicModalHtml({
+      config: cfg,
+      effective: evaluateEffectivePlayback(cfg, 'room'),
+      authState: {
+        checked: true,
+        configured: false,
+        connected: false,
+        connecting: false,
+        loadingLibrary: false,
+        redirectUri:
+          'https://ais-dev-ut2qpnagl7anrwreyl65as-277512564730.us-west2.run.app/api/spotify/callback',
+        profile: null,
+        authError: '',
+        sdkReady: false,
+        sdkDeviceId: '',
+        playbackNotice: '',
+      },
+      library: {
+        playlists: [],
+        likedTracks: [],
+        recentTracks: [],
+        activePlaylistId: '',
+        activePlaylistTracks: [],
+        searchQuery: '',
+        searchTracks: [],
+        searchPlaylists: [],
+        searching: false,
+      },
+      libraryTab: 'liked',
+      sfxVolume: 0.8,
+      soundEnabled: true,
+      formError: '',
+      draftSpotifyInput: cfg.spotifyInput,
+      draftLabel: cfg.spotifyLabel,
+      draftSearchQuery: '',
+    });
+
+    assert.ok(disconnectedHtml.includes('Conectar com Spotify (OAuth)'));
+    assert.ok(disconnectedHtml.includes('SPOTIFY_CLIENT_ID'));
+  });
+});
+

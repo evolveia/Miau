@@ -47,6 +47,9 @@ export interface SpotifyMusicConfig {
   playInLearn: boolean;
   miniPlayerVisible: boolean;
   miniPlayerExpanded: boolean;
+  selectedTrackArtist?: string;
+  selectedTrackImageUrl?: string;
+  selectedTrackUri?: string;
   updatedAtMs: number;
 }
 
@@ -54,6 +57,71 @@ export interface EffectivePlaybackState {
   shouldPlay: boolean;
   reason: 'playing' | 'paused' | 'muted' | 'paused_games' | 'paused_learn';
   label: string;
+}
+
+export interface SpotifyOAuthProfile {
+  id: string;
+  displayName: string;
+  email: string;
+  product: string;
+  avatarUrl: string;
+}
+
+export interface SpotifyTrackItem {
+  id: string;
+  uri: string;
+  name: string;
+  artist: string;
+  album: string;
+  imageUrl: string;
+  durationMs: number;
+  previewUrl: string | null;
+  externalUrl: string;
+}
+
+export interface SpotifyPlaylistItem {
+  id: string;
+  uri: string;
+  name: string;
+  ownerName: string;
+  trackCount: number;
+  imageUrl: string;
+  externalUrl: string;
+}
+
+export interface SpotifyAuthState {
+  checked: boolean;
+  configured: boolean;
+  connected: boolean;
+  connecting: boolean;
+  loadingLibrary: boolean;
+  redirectUri: string;
+  profile: SpotifyOAuthProfile | null;
+  authError: string;
+  sdkReady: boolean;
+  sdkDeviceId: string;
+  playbackNotice: string;
+}
+
+export interface SpotifyLibraryState {
+  playlists: SpotifyPlaylistItem[];
+  likedTracks: SpotifyTrackItem[];
+  recentTracks: SpotifyTrackItem[];
+  activePlaylistId: string;
+  activePlaylistTracks: SpotifyTrackItem[];
+  searchQuery: string;
+  searchTracks: SpotifyTrackItem[];
+  searchPlaylists: SpotifyPlaylistItem[];
+  searching: boolean;
+}
+
+interface SpotifySdkPlayer {
+  connect: () => Promise<boolean>;
+  disconnect: () => void;
+  pause: () => Promise<void>;
+  resume: () => Promise<void>;
+  setVolume: (vol: number) => Promise<void>;
+  addListener: (event: string, cb: (payload: unknown) => void) => void;
 }
 
 const STORAGE_KEY_PREFIX = 'miau_spotify_music_v1_';
@@ -112,19 +180,31 @@ export function getMusicPresetById(id: MusicPresetId): MusicPresetDef {
   return MUSIC_PRESETS.find((p) => p.id === id) || MUSIC_PRESETS[0];
 }
 
+export function isAllowedOAuthMessageOrigin(origin: string): boolean {
+  if (!origin) return false;
+  if (typeof window !== 'undefined' && origin === window.location.origin) {
+    return true;
+  }
+  return (
+    /^https:\/\/[a-z0-9.-]+\.run\.app$/i.test(origin) ||
+    /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)
+  );
+}
+
 export function parseSpotifyResource(rawInput: string): SpotifyParseResult {
   const trimmed = (rawInput || '').trim();
   if (!trimmed) {
     return {
       valid: false,
-      error: 'Cole um link ou URI do Spotify (ex.: https://open.spotify.com/playlist/... ou spotify:playlist:...).',
+      error:
+        'Cole um link ou URI do Spotify (ex.: https://open.spotify.com/playlist/... ou spotify:playlist:...).',
     };
   }
 
-  // Handle spotify:type:id URIs
-  const uriMatch = /^spotify:(playlist|album|track|episode|show):([A-Za-z0-9]{10,40})$/i.exec(
-    trimmed
-  );
+  const uriMatch =
+    /^spotify:(playlist|album|track|episode|show):([A-Za-z0-9]{10,40})$/i.exec(
+      trimmed
+    );
   if (uriMatch) {
     const resourceType = uriMatch[1].toLowerCase() as SpotifyResourceType;
     const resourceId = uriMatch[2];
@@ -138,14 +218,14 @@ export function parseSpotifyResource(rawInput: string): SpotifyParseResult {
     };
   }
 
-  // Handle https://open.spotify.com/... URLs (with optional /intl-pt/ or /embed/ prefix)
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(trimmed);
   } catch {
     return {
       valid: false,
-      error: 'Formato inválido. Use um link https://open.spotify.com/... ou URI spotify:playlist:...',
+      error:
+        'Formato inválido. Use um link https://open.spotify.com/... ou URI spotify:playlist:...',
     };
   }
 
@@ -164,7 +244,6 @@ export function parseSpotifyResource(rawInput: string): SpotifyParseResult {
     .map((s) => s.trim())
     .filter(Boolean);
 
-  // Strip optional /intl-xx or /embed segments
   while (
     segments.length > 0 &&
     (/^intl-[a-z0-9-]+$/i.test(segments[0]) || segments[0].toLowerCase() === 'embed')
@@ -212,6 +291,9 @@ export function createDefaultSpotifyMusicConfig(
     playInLearn: true,
     miniPlayerVisible: true,
     miniPlayerExpanded: false,
+    selectedTrackArtist: '',
+    selectedTrackImageUrl: '',
+    selectedTrackUri: preset.spotifyUri,
     updatedAtMs: Date.now(),
   };
 }
@@ -296,6 +378,42 @@ class SpotifyMusicService {
   private config: SpotifyMusicConfig = createDefaultSpotifyMusicConfig('guest');
   private activeContext: MusicContext = 'room';
 
+  // OAuth & API session kept strictly in memory (cookie fallback on server handles reloads safely)
+  private sessionToken = '';
+  private authState: SpotifyAuthState = {
+    checked: false,
+    configured: true,
+    connected: false,
+    connecting: false,
+    loadingLibrary: false,
+    redirectUri: '',
+    profile: null,
+    authError: '',
+    sdkReady: false,
+    sdkDeviceId: '',
+    playbackNotice: '',
+  };
+  private libraryState: SpotifyLibraryState = {
+    playlists: [],
+    likedTracks: [],
+    recentTracks: [],
+    activePlaylistId: '',
+    activePlaylistTracks: [],
+    searchQuery: '',
+    searchTracks: [],
+    searchPlaylists: [],
+    searching: false,
+  };
+  private oauthListenerAttached = false;
+  private oauthPopupWindow: Window | null = null;
+  private oauthPopupMonitor: number | null = null;
+
+  // Spotify Web Playback SDK & preview audio fallback
+  private sdkPlayer: SpotifySdkPlayer | null = null;
+  private sdkInitializing = false;
+  private previewAudio: HTMLAudioElement | null = null;
+  private activePreviewUrl: string | null = null;
+
   // Web Audio Ambient Engine (independent from SFX)
   private ambientCtx: AudioContext | null = null;
   private ambientMasterGain: GainNode | null = null;
@@ -312,6 +430,12 @@ class SpotifyMusicService {
 
   constructor() {
     this.config = this.loadConfig('guest');
+    if (typeof window !== 'undefined') {
+      this.attachOAuthMessageListener();
+      window.setTimeout(() => {
+        void this.fetchAuthStatus();
+      }, 250);
+    }
   }
 
   public onChange(listener: () => void): () => void {
@@ -328,6 +452,659 @@ class SpotifyMusicService {
       }
     });
     this.dockCallbacks?.onStateChanged();
+  }
+
+  private getApiHeaders(isMutation = false): Record<string, string> {
+    const headers: Record<string, string> = {};
+    if (this.sessionToken) {
+      headers.Authorization = `Bearer ${this.sessionToken}`;
+    }
+    if (isMutation) {
+      headers['Content-Type'] = 'application/json';
+      headers['X-Requested-With'] = 'XMLHttpRequest';
+    }
+    return headers;
+  }
+
+  private attachOAuthMessageListener(): void {
+    if (this.oauthListenerAttached || typeof window === 'undefined') return;
+    this.oauthListenerAttached = true;
+
+    window.addEventListener('message', (event: MessageEvent) => {
+      if (!isAllowedOAuthMessageOrigin(event.origin)) return;
+      const data = event.data as
+        | {
+            type?: string;
+            sessionToken?: string;
+            profile?: SpotifyOAuthProfile;
+            error?: string;
+          }
+        | undefined;
+      if (!data || typeof data.type !== 'string') return;
+
+      if (data.type === 'SPOTIFY_OAUTH_SUCCESS') {
+        this.clearPopupMonitor();
+        this.sessionToken =
+          typeof data.sessionToken === 'string' ? data.sessionToken : '';
+        this.authState = {
+          ...this.authState,
+          checked: true,
+          connected: true,
+          connecting: false,
+          profile: data.profile || null,
+          authError: '',
+          playbackNotice: '',
+        };
+        this.config.sourceMode = 'spotify';
+        this.saveConfig();
+        void this.loadLibrary();
+        if (this.authState.profile?.product === 'premium') {
+          void this.initWebPlaybackSdk();
+        }
+        this.notifyListeners();
+      } else if (data.type === 'SPOTIFY_OAUTH_ERROR') {
+        this.clearPopupMonitor();
+        this.authState = {
+          ...this.authState,
+          connecting: false,
+          authError:
+            typeof data.error === 'string' && data.error
+              ? data.error
+              : 'Não foi possível conectar ao Spotify.',
+        };
+        this.notifyListeners();
+      }
+    });
+  }
+
+  private clearPopupMonitor(): void {
+    if (this.oauthPopupMonitor !== null && typeof window !== 'undefined') {
+      window.clearInterval(this.oauthPopupMonitor);
+      this.oauthPopupMonitor = null;
+    }
+    this.oauthPopupWindow = null;
+  }
+
+  public getAuthState(): SpotifyAuthState {
+    return { ...this.authState };
+  }
+
+  public getLibraryState(): SpotifyLibraryState {
+    return {
+      ...this.libraryState,
+      playlists: [...this.libraryState.playlists],
+      likedTracks: [...this.libraryState.likedTracks],
+      recentTracks: [...this.libraryState.recentTracks],
+      activePlaylistTracks: [...this.libraryState.activePlaylistTracks],
+      searchTracks: [...this.libraryState.searchTracks],
+      searchPlaylists: [...this.libraryState.searchPlaylists],
+    };
+  }
+
+  public async fetchAuthStatus(): Promise<SpotifyAuthState> {
+    if (typeof window === 'undefined') return this.getAuthState();
+    try {
+      const url = `/api/spotify/status?origin=${encodeURIComponent(window.location.origin)}`;
+      const res = await fetch(url, {
+        credentials: 'include',
+        headers: this.getApiHeaders(),
+      });
+      if (!res.ok) throw new Error('status_failed');
+      const data = (await res.json()) as {
+        configured?: boolean;
+        connected?: boolean;
+        profile?: SpotifyOAuthProfile | null;
+        redirectUri?: string;
+      };
+      this.authState = {
+        ...this.authState,
+        checked: true,
+        configured: Boolean(data.configured),
+        connected: Boolean(data.connected),
+        redirectUri: data.redirectUri || '',
+        profile: data.profile || null,
+      };
+      if (this.authState.connected) {
+        if (this.libraryState.playlists.length === 0 && this.libraryState.likedTracks.length === 0) {
+          void this.loadLibrary();
+        }
+        if (this.authState.profile?.product === 'premium' && !this.sdkPlayer) {
+          void this.initWebPlaybackSdk();
+        }
+      }
+      this.notifyListeners();
+    } catch {
+      this.authState = { ...this.authState, checked: true };
+    }
+    return this.getAuthState();
+  }
+
+  public async connectWithSpotify(): Promise<{
+    started: boolean;
+    error?: string;
+  }> {
+    if (typeof window === 'undefined') {
+      return { started: false, error: 'Ambiente sem navegador.' };
+    }
+    this.authState = {
+      ...this.authState,
+      connecting: true,
+      authError: '',
+    };
+    this.notifyListeners();
+
+    try {
+      const res = await fetch(
+        `/api/spotify/auth/url?origin=${encodeURIComponent(window.location.origin)}`,
+        {
+          credentials: 'include',
+          headers: this.getApiHeaders(),
+        }
+      );
+      const data = (await res.json()) as {
+        configured?: boolean;
+        url?: string;
+        redirectUri?: string;
+        error?: string;
+      };
+
+      this.authState.configured = Boolean(data.configured);
+      this.authState.redirectUri = data.redirectUri || this.authState.redirectUri;
+
+      if (!data.configured || !data.url) {
+        const msg =
+          data.error ||
+          'Integração OAuth Spotify aguardando SPOTIFY_CLIENT_ID e SPOTIFY_CLIENT_SECRET no servidor.';
+        this.authState.connecting = false;
+        this.authState.authError = msg;
+        this.notifyListeners();
+        return { started: false, error: msg };
+      }
+
+      const width = 500;
+      const height = 720;
+      const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
+      const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
+      const popup = window.open(
+        data.url,
+        'miau_spotify_oauth',
+        `width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=yes`
+      );
+      if (!popup) {
+        const msg =
+          'O navegador bloqueou a janela de login do Spotify. Permita pop-ups para este site e tente novamente.';
+        this.authState.connecting = false;
+        this.authState.authError = msg;
+        this.notifyListeners();
+        return { started: false, error: msg };
+      }
+      this.oauthPopupWindow = popup;
+      this.clearPopupMonitor();
+      this.oauthPopupWindow = popup;
+      this.oauthPopupMonitor = window.setInterval(() => {
+        if (!this.oauthPopupWindow || this.oauthPopupWindow.closed) {
+          this.clearPopupMonitor();
+          if (this.authState.connecting) {
+            this.authState.connecting = false;
+            void this.fetchAuthStatus();
+            this.notifyListeners();
+          }
+        }
+      }, 600);
+      return { started: true };
+    } catch {
+      const msg = 'Não foi possível iniciar a conexão com o Spotify.';
+      this.authState.connecting = false;
+      this.authState.authError = msg;
+      this.notifyListeners();
+      return { started: false, error: msg };
+    }
+  }
+
+  public async disconnectSpotify(): Promise<void> {
+    this.stopPreviewAudio();
+    this.disconnectSdkPlayer();
+    this.sessionToken = '';
+    this.authState = {
+      ...this.authState,
+      connected: false,
+      connecting: false,
+      profile: null,
+      sdkReady: false,
+      sdkDeviceId: '',
+      authError: '',
+      playbackNotice: '',
+    };
+    this.libraryState = {
+      playlists: [],
+      likedTracks: [],
+      recentTracks: [],
+      activePlaylistId: '',
+      activePlaylistTracks: [],
+      searchQuery: '',
+      searchTracks: [],
+      searchPlaylists: [],
+      searching: false,
+    };
+    try {
+      await fetch('/api/spotify/logout', {
+        method: 'POST',
+        credentials: 'include',
+        headers: this.getApiHeaders(true),
+      });
+    } catch {
+      // Ignore network errors on logout
+    }
+    this.notifyListeners();
+  }
+
+  public async loadLibrary(): Promise<void> {
+    if (!this.authState.connected || typeof window === 'undefined') return;
+    this.authState.loadingLibrary = true;
+    this.notifyListeners();
+    try {
+      const res = await fetch('/api/spotify/library', {
+        credentials: 'include',
+        headers: this.getApiHeaders(),
+      });
+      if (res.status === 401) {
+        this.authState.connected = false;
+        this.authState.profile = null;
+        this.authState.loadingLibrary = false;
+        this.notifyListeners();
+        return;
+      }
+      if (!res.ok) throw new Error('library_error');
+      const data = (await res.json()) as {
+        profile?: SpotifyOAuthProfile;
+        playlists?: SpotifyPlaylistItem[];
+        likedTracks?: SpotifyTrackItem[];
+        recentTracks?: SpotifyTrackItem[];
+      };
+      if (data.profile) {
+        this.authState.profile = data.profile;
+      }
+      this.libraryState.playlists = Array.isArray(data.playlists)
+        ? data.playlists
+        : [];
+      this.libraryState.likedTracks = Array.isArray(data.likedTracks)
+        ? data.likedTracks
+        : [];
+      this.libraryState.recentTracks = Array.isArray(data.recentTracks)
+        ? data.recentTracks
+        : [];
+    } catch {
+      this.authState.authError =
+        'Não foi possível carregar suas músicas do Spotify agora.';
+    } finally {
+      this.authState.loadingLibrary = false;
+      this.notifyListeners();
+    }
+  }
+
+  public clearActivePlaylist(): void {
+    this.libraryState.activePlaylistId = '';
+    this.libraryState.activePlaylistTracks = [];
+    this.notifyListeners();
+  }
+
+  public async loadPlaylistTracks(playlistId: string): Promise<void> {
+    if (!this.authState.connected || !playlistId) return;
+    this.libraryState.activePlaylistId = playlistId;
+    this.libraryState.activePlaylistTracks = [];
+    this.notifyListeners();
+    try {
+      const res = await fetch(
+        `/api/spotify/playlists/${encodeURIComponent(playlistId)}/tracks`,
+        {
+          credentials: 'include',
+          headers: this.getApiHeaders(),
+        }
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as { tracks?: SpotifyTrackItem[] };
+      this.libraryState.activePlaylistTracks = Array.isArray(data.tracks)
+        ? data.tracks
+        : [];
+      this.notifyListeners();
+    } catch {
+      // Ignore transient error
+    }
+  }
+
+  public async searchCatalog(query: string): Promise<void> {
+    const clean = query.trim().slice(0, 80);
+    this.libraryState.searchQuery = clean;
+    if (!clean || !this.authState.connected) {
+      this.libraryState.searchTracks = [];
+      this.libraryState.searchPlaylists = [];
+      this.notifyListeners();
+      return;
+    }
+    this.libraryState.searching = true;
+    this.notifyListeners();
+    try {
+      const res = await fetch(
+        `/api/spotify/search?q=${encodeURIComponent(clean)}`,
+        {
+          credentials: 'include',
+          headers: this.getApiHeaders(),
+        }
+      );
+      if (!res.ok) throw new Error('search_error');
+      const data = (await res.json()) as {
+        tracks?: SpotifyTrackItem[];
+        playlists?: SpotifyPlaylistItem[];
+      };
+      this.libraryState.searchTracks = Array.isArray(data.tracks)
+        ? data.tracks
+        : [];
+      this.libraryState.searchPlaylists = Array.isArray(data.playlists)
+        ? data.playlists
+        : [];
+    } catch {
+      this.authState.authError = 'Erro ao buscar no Spotify.';
+    } finally {
+      this.libraryState.searching = false;
+      this.notifyListeners();
+    }
+  }
+
+  private async fetchSdkToken(): Promise<string | null> {
+    try {
+      const res = await fetch('/api/spotify/sdk-token', {
+        credentials: 'include',
+        headers: this.getApiHeaders(),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { accessToken?: string };
+      return data.accessToken || null;
+    } catch {
+      return null;
+    }
+  }
+
+  private disconnectSdkPlayer(): void {
+    try {
+      this.sdkPlayer?.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+    this.sdkPlayer = null;
+    this.sdkInitializing = false;
+  }
+
+  private async initWebPlaybackSdk(): Promise<void> {
+    if (
+      typeof window === 'undefined' ||
+      this.sdkPlayer ||
+      this.sdkInitializing ||
+      !this.authState.connected ||
+      this.authState.profile?.product !== 'premium'
+    ) {
+      return;
+    }
+    this.sdkInitializing = true;
+
+    const createPlayer = () => {
+      const win = window as unknown as {
+        Spotify?: {
+          Player: new (opts: {
+            name: string;
+            volume: number;
+            getOAuthToken: (cb: (t: string) => void) => void;
+          }) => SpotifySdkPlayer;
+        };
+      };
+      if (!win.Spotify?.Player || this.sdkPlayer) {
+        this.sdkInitializing = false;
+        return;
+      }
+      const player = new win.Spotify.Player({
+        name: 'Miau Player 🎵',
+        volume: this.config.isMuted ? 0 : this.config.musicVolume,
+        getOAuthToken: (cb) => {
+          void this.fetchSdkToken().then((t) => {
+            if (t) cb(t);
+          });
+        },
+      });
+
+      player.addListener('ready', (payload: unknown) => {
+        const deviceId =
+          payload && typeof payload === 'object'
+            ? String((payload as { device_id?: unknown }).device_id || '')
+            : '';
+        this.authState.sdkReady = Boolean(deviceId);
+        this.authState.sdkDeviceId = deviceId;
+        this.sdkInitializing = false;
+        this.notifyListeners();
+      });
+
+      player.addListener('not_ready', () => {
+        this.authState.sdkReady = false;
+        this.authState.sdkDeviceId = '';
+        this.notifyListeners();
+      });
+
+      player.addListener('player_state_changed', (state: unknown) => {
+        if (!state || typeof state !== 'object') return;
+        const s = state as {
+          paused?: boolean;
+          track_window?: {
+            current_track?: {
+              uri?: string;
+              name?: string;
+              artists?: Array<{ name?: string }>;
+              album?: { images?: Array<{ url?: string }> };
+            };
+          };
+        };
+        const current = s.track_window?.current_track;
+        if (current?.name) {
+          this.config.spotifyLabel = current.name.slice(0, 60);
+          this.config.selectedTrackArtist = (current.artists || [])
+            .map((a) => a.name || '')
+            .filter(Boolean)
+            .join(', ');
+          this.config.selectedTrackImageUrl =
+            current.album?.images?.[0]?.url || '';
+          if (current.uri) {
+            this.config.selectedTrackUri = current.uri;
+          }
+          this.saveConfig();
+          this.notifyListeners();
+        }
+      });
+
+      void player.connect().then((ok) => {
+        if (!ok) this.sdkInitializing = false;
+      });
+      this.sdkPlayer = player;
+    };
+
+    const win = window as unknown as {
+      Spotify?: unknown;
+      onSpotifyWebPlaybackSDKReady?: () => void;
+    };
+    if (win.Spotify) {
+      createPlayer();
+      return;
+    }
+
+    win.onSpotifyWebPlaybackSDKReady = () => {
+      createPlayer();
+    };
+    if (!document.getElementById('spotify-web-playback-sdk')) {
+      const script = document.createElement('script');
+      script.id = 'spotify-web-playback-sdk';
+      script.src = 'https://sdk.scdn.co/spotify-player.js';
+      script.async = true;
+      document.head.appendChild(script);
+    }
+  }
+
+  private playPreviewUrl(previewUrl: string | null): void {
+    this.stopPreviewAudio();
+    if (!previewUrl || typeof Audio === 'undefined') return;
+    this.activePreviewUrl = previewUrl;
+    const eff = this.getEffectivePlayback();
+    if (!eff.shouldPlay || this.config.sourceMode !== 'spotify') return;
+    try {
+      const audio = new Audio(previewUrl);
+      audio.loop = true;
+      audio.volume = this.config.isMuted ? 0 : this.config.musicVolume;
+      this.previewAudio = audio;
+      void audio.play().catch(() => {
+        // Autoplay policy handled gracefully via embed / manual play
+      });
+    } catch {
+      this.previewAudio = null;
+    }
+  }
+
+  private stopPreviewAudio(): void {
+    if (this.previewAudio) {
+      try {
+        this.previewAudio.pause();
+        this.previewAudio.src = '';
+      } catch {
+        // Ignore
+      }
+      this.previewAudio = null;
+    }
+  }
+
+  public async playSpotifyTrack(track: SpotifyTrackItem): Promise<void> {
+    this.config.presetId = 'custom';
+    this.config.sourceMode = 'spotify';
+    this.config.spotifyInput = track.externalUrl || track.uri;
+    this.config.spotifyEmbedUrl = `https://open.spotify.com/embed/track/${track.id}?utm_source=generator`;
+    this.config.spotifyLabel = track.name.slice(0, 60);
+    this.config.selectedTrackArtist = track.artist;
+    this.config.selectedTrackImageUrl = track.imageUrl;
+    this.config.selectedTrackUri = track.uri;
+    this.config.isPlaying = true;
+    this.config.isMuted = false;
+    this.config.miniPlayerVisible = true;
+    this.spotifyEmbedErrored = false;
+    this.activePreviewUrl = track.previewUrl;
+    this.saveConfig();
+
+    let startedViaApi = false;
+    if (this.authState.connected) {
+      try {
+        const res = await fetch('/api/spotify/player/play', {
+          method: 'PUT',
+          credentials: 'include',
+          headers: this.getApiHeaders(true),
+          body: JSON.stringify({
+            uri: track.uri,
+            deviceId: this.authState.sdkDeviceId || undefined,
+          }),
+        });
+        const data = (await res.json()) as { ok?: boolean; message?: string };
+        startedViaApi = Boolean(data.ok);
+        this.authState.playbackNotice = data.ok ? '' : data.message || '';
+      } catch {
+        startedViaApi = false;
+      }
+    }
+
+    if (!startedViaApi && track.previewUrl) {
+      this.playPreviewUrl(track.previewUrl);
+    } else if (!startedViaApi) {
+      this.config.miniPlayerExpanded = true;
+    }
+
+    this.syncAudioEngine();
+    this.renderDock();
+    this.notifyListeners();
+  }
+
+  public async playSpotifyPlaylist(playlist: SpotifyPlaylistItem): Promise<void> {
+    this.config.presetId = 'custom';
+    this.config.sourceMode = 'spotify';
+    this.config.spotifyInput = playlist.externalUrl || playlist.uri;
+    this.config.spotifyEmbedUrl = `https://open.spotify.com/embed/playlist/${playlist.id}?utm_source=generator`;
+    this.config.spotifyLabel = playlist.name.slice(0, 60);
+    this.config.selectedTrackArtist = playlist.ownerName || 'Playlist Spotify';
+    this.config.selectedTrackImageUrl = playlist.imageUrl;
+    this.config.selectedTrackUri = playlist.uri;
+    this.config.isPlaying = true;
+    this.config.isMuted = false;
+    this.config.miniPlayerVisible = true;
+    this.spotifyEmbedErrored = false;
+    this.activePreviewUrl = null;
+    this.saveConfig();
+
+    let startedViaApi = false;
+    if (this.authState.connected) {
+      try {
+        const res = await fetch('/api/spotify/player/play', {
+          method: 'PUT',
+          credentials: 'include',
+          headers: this.getApiHeaders(true),
+          body: JSON.stringify({
+            uri: playlist.uri,
+            deviceId: this.authState.sdkDeviceId || undefined,
+          }),
+        });
+        const data = (await res.json()) as { ok?: boolean; message?: string };
+        startedViaApi = Boolean(data.ok);
+        this.authState.playbackNotice = data.ok ? '' : data.message || '';
+      } catch {
+        startedViaApi = false;
+      }
+    }
+
+    if (!startedViaApi) {
+      this.config.miniPlayerExpanded = true;
+    }
+
+    this.syncAudioEngine();
+    this.renderDock();
+    this.notifyListeners();
+  }
+
+  private async syncRemotePlayState(shouldPlay: boolean): Promise<void> {
+    if (!this.authState.connected || this.config.sourceMode !== 'spotify') return;
+    if (this.sdkPlayer && this.authState.sdkReady) {
+      try {
+        if (shouldPlay) {
+          await this.sdkPlayer.resume();
+        } else {
+          await this.sdkPlayer.pause();
+        }
+        return;
+      } catch {
+        // Fallback to REST API
+      }
+    }
+    try {
+      if (shouldPlay) {
+        await fetch('/api/spotify/player/play', {
+          method: 'PUT',
+          credentials: 'include',
+          headers: this.getApiHeaders(true),
+          body: JSON.stringify({
+            uri: this.config.selectedTrackUri || undefined,
+            deviceId: this.authState.sdkDeviceId || undefined,
+          }),
+        });
+      } else {
+        await fetch('/api/spotify/player/pause', {
+          method: 'PUT',
+          credentials: 'include',
+          headers: this.getApiHeaders(true),
+          body: JSON.stringify({
+            deviceId: this.authState.sdkDeviceId || undefined,
+          }),
+        });
+      }
+    } catch {
+      // Ignore network errors
+    }
   }
 
   private getStorageKey(ownerId: string): string {
@@ -388,6 +1165,18 @@ class SpotifyMusicService {
             ? parsed.miniPlayerVisible
             : true,
         miniPlayerExpanded: Boolean(parsed.miniPlayerExpanded),
+        selectedTrackArtist:
+          typeof parsed.selectedTrackArtist === 'string'
+            ? parsed.selectedTrackArtist.slice(0, 80)
+            : '',
+        selectedTrackImageUrl:
+          typeof parsed.selectedTrackImageUrl === 'string'
+            ? parsed.selectedTrackImageUrl.slice(0, 300)
+            : '',
+        selectedTrackUri:
+          typeof parsed.selectedTrackUri === 'string'
+            ? parsed.selectedTrackUri.slice(0, 80)
+            : fallback.selectedTrackUri,
         updatedAtMs:
           typeof parsed.updatedAtMs === 'number'
             ? parsed.updatedAtMs
@@ -447,6 +1236,8 @@ class SpotifyMusicService {
     this.config.sourceMode = mode;
     if (mode === 'ambient') {
       this.spotifyEmbedErrored = false;
+      this.stopPreviewAudio();
+      void this.syncRemotePlayState(false);
     }
     this.saveConfig();
     this.syncAudioEngine();
@@ -455,18 +1246,27 @@ class SpotifyMusicService {
     return this.getConfig();
   }
 
-  public selectPreset(presetId: Exclude<MusicPresetId, 'custom'>): SpotifyMusicConfig {
+  public selectPreset(
+    presetId: Exclude<MusicPresetId, 'custom'>
+  ): SpotifyMusicConfig {
     const preset = getMusicPresetById(presetId);
     this.config.presetId = preset.id;
     this.config.ambientMood = preset.ambientMood;
     this.config.spotifyInput = preset.spotifyUrl;
     this.config.spotifyEmbedUrl = preset.spotifyEmbedUrl;
     this.config.spotifyLabel = preset.title;
+    this.config.selectedTrackArtist = preset.subtitle;
+    this.config.selectedTrackImageUrl = '';
+    this.config.selectedTrackUri = preset.spotifyUri;
     this.config.isPlaying = true;
     this.config.isMuted = false;
     this.spotifyEmbedErrored = false;
+    this.activePreviewUrl = null;
     this.saveConfig();
     this.syncAudioEngine();
+    if (this.authState.connected && this.config.sourceMode === 'spotify') {
+      void this.syncRemotePlayState(true);
+    }
     this.renderDock();
     this.notifyListeners();
     return this.getConfig();
@@ -492,6 +1292,10 @@ class SpotifyMusicService {
       (customTitle || '').trim().slice(0, 60) ||
       parsed.label ||
       'Conteúdo do Spotify';
+    this.config.selectedTrackUri =
+      parsed.resourceType && parsed.resourceId
+        ? `spotify:${parsed.resourceType}:${parsed.resourceId}`
+        : '';
     this.config.isPlaying = true;
     this.config.isMuted = false;
     this.config.miniPlayerVisible = true;
@@ -499,6 +1303,9 @@ class SpotifyMusicService {
     this.spotifyEmbedErrored = false;
     this.saveConfig();
     this.syncAudioEngine();
+    if (this.authState.connected) {
+      void this.syncRemotePlayState(true);
+    }
     this.renderDock();
     this.notifyListeners();
     return { ok: true, config: this.getConfig() };
@@ -525,6 +1332,9 @@ class SpotifyMusicService {
     }
     this.saveConfig();
     this.syncAudioEngine();
+    void this.syncRemotePlayState(
+      this.getEffectivePlayback().shouldPlay && this.config.sourceMode === 'spotify'
+    );
     this.renderDock();
     this.notifyListeners();
     return this.getConfig();
@@ -534,6 +1344,9 @@ class SpotifyMusicService {
     this.config.isPlaying = playing;
     this.saveConfig();
     this.syncAudioEngine();
+    void this.syncRemotePlayState(
+      this.getEffectivePlayback().shouldPlay && this.config.sourceMode === 'spotify'
+    );
     this.renderDock();
     this.notifyListeners();
     return this.getConfig();
@@ -543,6 +1356,9 @@ class SpotifyMusicService {
     this.config.isMuted = !this.config.isMuted;
     this.saveConfig();
     this.syncAudioEngine();
+    void this.syncRemotePlayState(
+      this.getEffectivePlayback().shouldPlay && this.config.sourceMode === 'spotify'
+    );
     this.renderDock();
     this.notifyListeners();
     return this.getConfig();
@@ -556,6 +1372,12 @@ class SpotifyMusicService {
     }
     this.saveConfig();
     this.syncAmbientGain();
+    if (this.previewAudio) {
+      this.previewAudio.volume = this.config.isMuted ? 0 : clamped;
+    }
+    if (this.sdkPlayer && this.authState.sdkReady) {
+      void this.sdkPlayer.setVolume(this.config.isMuted ? 0 : clamped).catch(() => {});
+    }
     this.notifyListeners();
     return this.getConfig();
   }
@@ -690,11 +1512,28 @@ class SpotifyMusicService {
   public syncAudioEngine(): void {
     const eff = this.getEffectivePlayback();
     if (eff.shouldPlay && this.config.sourceMode === 'ambient') {
-      // Restart timer if mood interval changed
+      this.stopPreviewAudio();
       this.stopAmbientLoop();
       this.startAmbientLoop();
-    } else {
-      this.stopAmbientLoop();
+      return;
+    }
+    this.stopAmbientLoop();
+
+    if (
+      eff.shouldPlay &&
+      this.config.sourceMode === 'spotify' &&
+      this.activePreviewUrl
+    ) {
+      if (!this.previewAudio || this.previewAudio.src !== this.activePreviewUrl) {
+        this.playPreviewUrl(this.activePreviewUrl);
+      } else {
+        this.previewAudio.volume = this.config.isMuted ? 0 : this.config.musicVolume;
+        if (this.previewAudio.paused) {
+          void this.previewAudio.play().catch(() => {});
+        }
+      }
+    } else if (this.previewAudio && !this.previewAudio.paused) {
+      this.previewAudio.pause();
     }
   }
 
@@ -732,6 +1571,7 @@ class SpotifyMusicService {
 
   public unmountDock(): void {
     this.stopAmbientLoop();
+    this.stopPreviewAudio();
     if (this.dockHostEl) {
       this.dockHostEl.remove();
       this.dockHostEl = null;
@@ -824,7 +1664,6 @@ class SpotifyMusicService {
         this.dockCallbacks?.onOpenMusicSettings();
       });
 
-    // Keep Spotify iframe alive without recreating on unrelated UI renders
     const wantSpotifyMount =
       this.config.sourceMode === 'spotify' &&
       !isSpotifyBlockedByContext &&
@@ -860,7 +1699,9 @@ class SpotifyMusicService {
               ${
                 this.spotifyEmbedErrored
                   ? 'Sem login ou Premium? Use a música ambiente.'
-                  : 'Sem conta/Premium? Troque para Ambiente.'
+                  : this.authState.connected
+                    ? 'Spotify conectado! Escolha músicas no Menu.'
+                    : 'Sem conta/Premium? Conecte no Menu ou use Ambiente.'
               }
             </span>
             <button id="btn-dock-fallback-ambient" type="button" class="px-2 py-0.5 rounded-full bg-purple-600 hover:bg-purple-500 text-[10px] font-extrabold text-white shrink-0 transition">
@@ -893,7 +1734,6 @@ class SpotifyMusicService {
         cardBox.style.opacity = '1';
         cardBox.style.pointerEvents = 'auto';
       } else {
-        // Keep iframe mounted offscreen while collapsed so playback continues uninterrupted
         cardBox.style.position = 'fixed';
         cardBox.style.left = '-9999px';
         cardBox.style.opacity = '0.001';

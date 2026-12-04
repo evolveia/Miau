@@ -39,15 +39,27 @@ export interface UserGameProgressSummary {
   }>;
 }
 
+export interface AuthProviderLinkState {
+  isAuthenticated: boolean;
+  email: string;
+  hasGoogle: boolean;
+  hasPassword: boolean;
+  platformLabel: string;
+}
+
 export interface UserProfileModalDeps {
   getProfile: () => UserHumanProfile;
   getGameProgressSummary?: () => UserGameProgressSummary;
+  getAuthLinkState?: () => AuthProviderLinkState | null;
   onSave: (draft: UserHumanProfile) => Promise<void>;
   onDelete: () => Promise<void>;
   onBackToMenu: () => void;
   onOpenLearn: () => void;
   onOpenRanking?: () => void;
   onOpenShop?: () => void;
+  onOpenWallet?: () => void;
+  onLinkEmailPassword?: (email: string, password: string) => Promise<void>;
+  onLinkGoogle?: () => Promise<void>;
   onRequestRerender: () => void;
   onToast: (msg: string) => void;
 }
@@ -68,6 +80,9 @@ export class UserProfileModalController {
   private cameraFacing: 'user' | 'environment' = 'user';
   private cameraStream: MediaStream | null = null;
   private cameraError = '';
+  private linkAuthBusy = false;
+  private linkAuthMessage = '';
+  private linkAuthError = '';
 
   constructor(private deps: UserProfileModalDeps) {
     this.draft = { ...deps.getProfile() };
@@ -157,6 +172,83 @@ export class UserProfileModalController {
             🛍️ Loja de Acessórios
           </button>
         </div>
+        <button id="btn-profile-open-wallet" type="button" class="w-full py-2 px-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 font-extrabold text-[11px] hover:bg-emerald-100/80 transition">
+          💰 Extrato de Moedas (Ganhos, Gastos e Evolução)
+        </button>
+      </div>
+    `;
+  }
+
+  private renderAuthLinkCard(linkState: AuthProviderLinkState): string {
+    if (!linkState.isAuthenticated) return '';
+    return `
+      <div class="bg-white/95 rounded-2xl p-3.5 border border-indigo-200 shadow-sm flex flex-col gap-2 text-left">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <div class="text-xs font-extrabold text-[#3b1f6e]">🔐 Acesso Unificado (Web + App)</div>
+          <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800">${escapeHtml(linkState.platformLabel)}</span>
+        </div>
+        <p class="text-[11px] font-semibold text-[#6b4d9e]">
+          Vincule Google e E-mail/Senha na mesma conta (${escapeHtml(linkState.email || 'sua conta')}) para entrar por qualquer aparelho mantendo todas as moedas e fases.
+        </p>
+        <div class="flex items-center gap-1.5 flex-wrap">
+          <span class="text-[10px] font-extrabold px-2 py-0.5 rounded-full ${linkState.hasGoogle ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'}">
+            Google ${linkState.hasGoogle ? '✓ Vinculado' : 'Não vinculado'}
+          </span>
+          <span class="text-[10px] font-extrabold px-2 py-0.5 rounded-full ${linkState.hasPassword ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'}">
+            E-mail e Senha ${linkState.hasPassword ? '✓ Vinculado' : 'Não vinculado'}
+          </span>
+        </div>
+        ${
+          this.linkAuthMessage
+            ? `<div class="text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl px-2.5 py-1.5">${escapeHtml(this.linkAuthMessage)}</div>`
+            : ''
+        }
+        ${
+          this.linkAuthError
+            ? `<div class="text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-2.5 py-1.5">${escapeHtml(this.linkAuthError)}</div>`
+            : ''
+        }
+        ${
+          !linkState.hasPassword
+            ? `<form id="profile-link-email-form" class="flex flex-col gap-1.5 pt-1">
+                 <input
+                   id="profile-link-email"
+                   type="email"
+                   required
+                   placeholder="Seu e-mail"
+                   value="${escapeHtml(linkState.email)}"
+                   class="w-full rounded-xl bg-[#f4effb] border border-purple-100 px-3 py-1.5 text-xs font-bold text-[#3b1f6e]"
+                 />
+                 <input
+                   id="profile-link-password"
+                   type="password"
+                   required
+                   minlength="6"
+                   placeholder="Crie uma senha (mínimo 6 caracteres)"
+                   class="w-full rounded-xl bg-[#f4effb] border border-purple-100 px-3 py-1.5 text-xs font-bold text-[#3b1f6e]"
+                 />
+                 <button
+                   type="submit"
+                   ${this.linkAuthBusy ? 'disabled' : ''}
+                   class="w-full py-2 rounded-xl bg-indigo-600 text-white text-[11px] font-extrabold hover:bg-indigo-700 disabled:opacity-60 transition"
+                 >
+                   ${this.linkAuthBusy ? 'Vinculando...' : '🔑 Vincular E-mail e Senha nesta Conta'}
+                 </button>
+               </form>`
+            : ''
+        }
+        ${
+          !linkState.hasGoogle
+            ? `<button
+                 id="btn-profile-link-google"
+                 type="button"
+                 ${this.linkAuthBusy ? 'disabled' : ''}
+                 class="w-full py-2 rounded-xl bg-white border border-purple-200 text-[#3b1f6e] text-[11px] font-extrabold hover:bg-purple-50 disabled:opacity-60 transition"
+               >
+                 ${this.linkAuthBusy ? 'Vinculando...' : '🔗 Vincular Conta Google'}
+               </button>`
+            : ''
+        }
       </div>
     `;
   }
@@ -169,6 +261,7 @@ export class UserProfileModalController {
     const age = calculateAgeFromBirthDate(activeData.birthDate);
     const todayIso = new Date().toISOString().slice(0, 10);
     const gameSummary = this.deps.getGameProgressSummary?.() ?? null;
+    const authLinkState = this.deps.getAuthLinkState?.() ?? null;
 
     if (this.mode === 'view' && hasSaved) {
       return `
@@ -229,6 +322,7 @@ export class UserProfileModalController {
           </div>
 
           ${gameSummary ? this.renderPersonalGameStatsCard(gameSummary) : ''}
+          ${authLinkState ? this.renderAuthLinkCard(authLinkState) : ''}
 
           <button
             id="btn-profile-edit"
@@ -492,6 +586,60 @@ export class UserProfileModalController {
     root.querySelector('#btn-profile-open-shop')?.addEventListener('click', () => {
       this.disposeCameraStream();
       this.deps.onOpenShop?.();
+    });
+
+    root.querySelector('#btn-profile-open-wallet')?.addEventListener('click', () => {
+      this.disposeCameraStream();
+      this.deps.onOpenWallet?.();
+    });
+
+    root
+      .querySelector('#profile-link-email-form')
+      ?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (this.linkAuthBusy || !this.deps.onLinkEmailPassword) return;
+        const emailEl = root.querySelector('#profile-link-email') as HTMLInputElement | null;
+        const pwEl = root.querySelector('#profile-link-password') as HTMLInputElement | null;
+        const emailVal = (emailEl?.value || '').trim();
+        const pwVal = pwEl?.value || '';
+        if (!emailVal.includes('@') || pwVal.length < 6) {
+          this.linkAuthError = 'Informe um e-mail válido e senha com pelo menos 6 caracteres.';
+          this.linkAuthMessage = '';
+          this.deps.onRequestRerender();
+          return;
+        }
+        this.linkAuthBusy = true;
+        this.linkAuthError = '';
+        this.linkAuthMessage = '';
+        this.deps.onRequestRerender();
+        try {
+          await this.deps.onLinkEmailPassword(emailVal, pwVal);
+          this.linkAuthMessage = 'E-mail e senha vinculados! Agora você pode entrar por ambos.';
+        } catch (err) {
+          this.linkAuthError =
+            err instanceof Error ? err.message : 'Não foi possível vincular e-mail/senha.';
+        } finally {
+          this.linkAuthBusy = false;
+          this.deps.onRequestRerender();
+        }
+      });
+
+    root.querySelector('#btn-profile-link-google')?.addEventListener('click', async () => {
+      if (this.linkAuthBusy || !this.deps.onLinkGoogle) return;
+      this.linkAuthBusy = true;
+      this.linkAuthError = '';
+      this.linkAuthMessage = '';
+      this.deps.onRequestRerender();
+      try {
+        await this.deps.onLinkGoogle();
+        this.linkAuthMessage = 'Conta Google vinculada com sucesso!';
+      } catch (err) {
+        this.linkAuthError =
+          err instanceof Error ? err.message : 'Não foi possível vincular conta Google.';
+      } finally {
+        this.linkAuthBusy = false;
+        this.deps.onRequestRerender();
+      }
     });
 
     if (this.mode === 'view') {

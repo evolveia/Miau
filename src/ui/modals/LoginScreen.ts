@@ -12,10 +12,14 @@ export interface LoginScreenRenderParams {
 }
 
 export interface LoginEventHandlers {
-  onTogglePassword: (savedEmail: string, savedPw: string) => void;
+  onTogglePassword: (savedEmail: string, savedPw: string, savedName?: string) => void;
   onSwitchMode: (mode: 'login' | 'register' | 'forgot') => void;
   onGoogleSignIn: () => Promise<void>;
-  onSubmitCredentials: (emailOrUser: string, password: string) => Promise<void>;
+  onSubmitCredentials: (
+    emailOrUser: string,
+    password: string,
+    fullName?: string
+  ) => Promise<void>;
   onOpenLegal: (doc: 'terms' | 'privacy') => void;
   onCloseLegal: () => void;
   onInstallApp: () => void;
@@ -91,6 +95,23 @@ export function renderLoginScreenHtml(params: LoginScreenRenderParams): string {
           ${
             params.authNotice
               ? `<div class="text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2">${escapeHtml(params.authNotice)}</div>`
+              : ''
+          }
+
+          ${
+            params.authMode === 'register'
+              ? `
+                <div class="relative flex items-center bg-[#efeaf8] rounded-xl px-3.5 py-2.5 border border-purple-100 focus-within:border-purple-400">
+                  <span class="text-[#7b5ea7] mr-2.5 text-base">🪪</span>
+                  <input
+                    id="login-fullname"
+                    type="text"
+                    maxlength="80"
+                    placeholder="Seu Nome Completo (para seu perfil e ranking)"
+                    class="w-full bg-transparent text-sm text-[#3b1f6e] placeholder-[#8c78ad] focus:outline-none"
+                  />
+                </div>
+              `
               : ''
           }
 
@@ -207,11 +228,16 @@ export function bindLoginScreenEvents(
   handlers: LoginEventHandlers
 ): void {
   const form = root.querySelector('#login-form') as HTMLFormElement | null;
+  const fullNameInput = root.querySelector('#login-fullname') as HTMLInputElement | null;
   const emailInput = root.querySelector('#login-email') as HTMLInputElement | null;
   const pwInput = root.querySelector('#login-password') as HTMLInputElement | null;
 
   root.querySelector('#toggle-pw')?.addEventListener('click', () => {
-    handlers.onTogglePassword(emailInput?.value || '', pwInput?.value || '');
+    handlers.onTogglePassword(
+      emailInput?.value || '',
+      pwInput?.value || '',
+      fullNameInput?.value || ''
+    );
   });
 
   root.querySelector('#link-forgot')?.addEventListener('click', () => {
@@ -230,7 +256,8 @@ export function bindLoginScreenEvents(
     e.preventDefault();
     void handlers.onSubmitCredentials(
       (emailInput?.value || '').trim(),
-      pwInput?.value || ''
+      pwInput?.value || '',
+      (fullNameInput?.value || '').trim()
     );
   });
 

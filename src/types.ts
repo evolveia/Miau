@@ -46,7 +46,109 @@ export type ActiveModal =
   | 'settings'
   | 'music'
   | 'agenda'
-  | 'legal';
+  | 'legal'
+  | 'wallet';
+
+export type AccessPlatform = 'web' | 'pwa_app';
+
+export type AuthAccessMethod =
+  | 'google'
+  | 'email_password'
+  | 'email_register'
+  | 'local';
+
+export type CoinLedgerKind = 'earn' | 'spend';
+
+export type CoinLedgerCategory =
+  | 'minigame'
+  | 'education'
+  | 'care'
+  | 'bath'
+  | 'routine'
+  | 'mission'
+  | 'achievement'
+  | 'level_up'
+  | 'ranking_prize'
+  | 'shop_item'
+  | 'food'
+  | 'consumable'
+  | 'migration';
+
+export interface CoinLedgerEntry {
+  id: string;
+  ownerId: string;
+  kind: CoinLedgerKind;
+  category: CoinLedgerCategory;
+  amount: number;
+  balanceAfter: number;
+  description: string;
+  platform: AccessPlatform;
+  authMethod: AuthAccessMethod;
+  createdAtMs: number;
+}
+
+export type ProgressionLogKind =
+  | 'level_up'
+  | 'score_record'
+  | 'stage_up'
+  | 'ranking_milestone';
+
+export interface ProgressionLogEntry {
+  id: string;
+  ownerId: string;
+  kind: ProgressionLogKind;
+  title: string;
+  detail: string;
+  level: number;
+  xp: number;
+  gameId?: GameId;
+  score?: number;
+  stage?: number;
+  overallRank?: number;
+  platform: AccessPlatform;
+  authMethod: AuthAccessMethod;
+  createdAtMs: number;
+}
+
+export interface AccountWalletSummary {
+  ownerId: string;
+  playerName: string;
+  email: string;
+  currentCoins: number;
+  baselineCoins: number;
+  totalEarned: number;
+  totalSpent: number;
+  highestCoins: number;
+  level: number;
+  xp: number;
+  totalScore: number;
+  bestStage: number;
+  overallRank: number;
+  lastPlatform: AccessPlatform;
+  lastAuthMethod: AuthAccessMethod;
+  updatedAtMs: number;
+}
+
+export interface AccountEmailVault {
+  verifiedEmail: string;
+  authEmail?: string;
+  primaryOwnerId: string;
+  playerName: string;
+  petName: string;
+  coins: number;
+  baselineCoins: number;
+  totalEarned: number;
+  totalSpent: number;
+  level: number;
+  xp: number;
+  ownedItems: string[];
+  unlockedAchievements: string[];
+  progress: AchievementProgress;
+  gameRecords: Record<GameId, GameStatsRecord>;
+  lastPlatform: AccessPlatform;
+  lastAuthMethod: AuthAccessMethod;
+  updatedAtMs: number;
+}
 
 export type SchoolingLevel =
   | 'educacao_infantil'

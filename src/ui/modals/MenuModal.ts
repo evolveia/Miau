@@ -97,6 +97,24 @@ export function renderMenuModalHtml(params: MenuModalRenderParams): string {
         </span>
       </button>
 
+      <!-- Card: Moedas, Extrato & Evolução -->
+      <button
+        id="btn-menu-wallet"
+        type="button"
+        class="w-full py-2.5 px-3 rounded-2xl bg-gradient-to-r from-amber-50 via-yellow-50 to-purple-50 border-2 border-amber-200 text-[#3b1f6e] font-bold text-sm flex items-center gap-3 text-left shadow-sm hover:brightness-[0.98] transition"
+      >
+        <span class="w-10 h-10 rounded-xl bg-gradient-to-br from-amber-400 to-orange-500 text-white flex items-center justify-center text-xl shadow-sm shrink-0">💰</span>
+        <div class="flex-1 min-w-0 text-left">
+          <div class="font-display font-bold text-[15px] leading-tight text-[#3b1f6e]">Moedas, Extrato & Evolução</div>
+          <div class="text-[11px] font-semibold text-[#6b4d9e] truncate">
+            🪙 ${(params.coins ?? 0).toLocaleString('pt-BR')} • Ganhos, gastos, níveis e Web/App
+          </div>
+        </div>
+        <span class="text-[10px] font-extrabold px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 shrink-0">
+          Extrato
+        </span>
+      </button>
+
       <!-- Card Destaque: Vamos Aprender -->
       <button
         id="btn-menu-learn"

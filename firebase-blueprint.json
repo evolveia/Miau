@@ -527,6 +527,220 @@
         "playedAtMs",
         "createdAt"
       ]
+    },
+    "AccountWalletSummary": {
+      "title": "AccountWalletSummary",
+      "description": "Cloud-synced authoritative coin wallet and account progression summary at /users/{userId}/private/wallet.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "playerName": { "type": "string", "minLength": 0, "maxLength": 80 },
+        "email": { "type": "string", "minLength": 0, "maxLength": 160 },
+        "currentCoins": { "type": "integer" },
+        "baselineCoins": { "type": "integer" },
+        "totalEarned": { "type": "integer" },
+        "totalSpent": { "type": "integer" },
+        "highestCoins": { "type": "integer" },
+        "level": { "type": "integer" },
+        "xp": { "type": "integer" },
+        "totalScore": { "type": "integer" },
+        "bestStage": { "type": "integer" },
+        "overallRank": { "type": "integer" },
+        "lastPlatform": { "type": "string", "enum": ["web", "pwa_app"] },
+        "lastAuthMethod": {
+          "type": "string",
+          "enum": ["google", "email_password", "email_register", "local"]
+        },
+        "updatedAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "playerName",
+        "email",
+        "currentCoins",
+        "baselineCoins",
+        "totalEarned",
+        "totalSpent",
+        "highestCoins",
+        "level",
+        "xp",
+        "totalScore",
+        "bestStage",
+        "overallRank",
+        "lastPlatform",
+        "lastAuthMethod",
+        "updatedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CoinLedgerEntry": {
+      "title": "CoinLedgerEntry",
+      "description": "Immutable append-only coin earn/spend transaction at /users/{userId}/coinLedger/{txId}.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": { "type": "string", "enum": ["earn", "spend"] },
+        "category": {
+          "type": "string",
+          "enum": [
+            "minigame",
+            "education",
+            "care",
+            "bath",
+            "routine",
+            "mission",
+            "achievement",
+            "level_up",
+            "ranking_prize",
+            "shop_item",
+            "food",
+            "consumable",
+            "migration"
+          ]
+        },
+        "amount": { "type": "integer" },
+        "balanceAfter": { "type": "integer" },
+        "description": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "platform": { "type": "string", "enum": ["web", "pwa_app"] },
+        "authMethod": {
+          "type": "string",
+          "enum": ["google", "email_password", "email_register", "local"]
+        },
+        "createdAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "kind",
+        "category",
+        "amount",
+        "balanceAfter",
+        "description",
+        "platform",
+        "authMethod",
+        "createdAtMs",
+        "createdAt"
+      ]
+    },
+    "ProgressionLogEntry": {
+      "title": "ProgressionLogEntry",
+      "description": "Immutable append-only milestone log for level, score, stage, and ranking evolution at /users/{userId}/progressionLog/{entryId}.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["level_up", "score_record", "stage_up", "ranking_milestone"]
+        },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "detail": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "level": { "type": "integer" },
+        "xp": { "type": "integer" },
+        "gameId": {
+          "type": "string",
+          "enum": ["fish", "memory", "escape", "galaxy", "pacmiau", "maze"]
+        },
+        "score": { "type": "integer" },
+        "stage": { "type": "integer" },
+        "overallRank": { "type": "integer" },
+        "platform": { "type": "string", "enum": ["web", "pwa_app"] },
+        "authMethod": {
+          "type": "string",
+          "enum": ["google", "email_password", "email_register", "local"]
+        },
+        "createdAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "kind",
+        "title",
+        "detail",
+        "level",
+        "xp",
+        "platform",
+        "authMethod",
+        "createdAtMs",
+        "createdAt"
+      ]
+    },
+    "AccountEmailVault": {
+      "title": "AccountEmailVault",
+      "description": "Cross-UID recovery vault keyed by 64-char SHA-256 email hash at /accountVaults/{vaultId} to preserve coins and progression across Web/PWA App and Auth providers.",
+      "type": "object",
+      "properties": {
+        "verifiedEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "authEmail": { "type": "string", "minLength": 0, "maxLength": 160 },
+        "primaryOwnerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "playerName": { "type": "string", "minLength": 0, "maxLength": 80 },
+        "petName": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "coins": { "type": "integer" },
+        "baselineCoins": { "type": "integer" },
+        "totalEarned": { "type": "integer" },
+        "totalSpent": { "type": "integer" },
+        "level": { "type": "integer" },
+        "xp": { "type": "integer" },
+        "ownedItems": { "type": "array" },
+        "unlockedAchievements": { "type": "array" },
+        "progress": { "type": "object" },
+        "gameRecords": { "type": "object" },
+        "lastPlatform": { "type": "string", "enum": ["web", "pwa_app"] },
+        "lastAuthMethod": {
+          "type": "string",
+          "enum": ["google", "email_password", "email_register", "local"]
+        },
+        "updatedAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "verifiedEmail",
+        "primaryOwnerId",
+        "playerName",
+        "petName",
+        "coins",
+        "baselineCoins",
+        "totalEarned",
+        "totalSpent",
+        "level",
+        "xp",
+        "ownedItems",
+        "unlockedAchievements",
+        "progress",
+        "gameRecords",
+        "lastPlatform",
+        "lastAuthMethod",
+        "updatedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -536,7 +750,7 @@
     },
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/UserPrivateInfo" },
-      "description": "Isolated private metadata (info, profile UserHumanProfile, parental ParentalControlConfig, memory AffectiveMemoryProfile, and rankingRewards RankingRewards) for the user."
+      "description": "Isolated private metadata (info, profile UserHumanProfile, parental ParentalControlConfig, memory AffectiveMemoryProfile, rankingRewards RankingRewards, and wallet AccountWalletSummary) for the user."
     },
     "/users/{userId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/ChatMessage" },
@@ -546,6 +760,14 @@
       "schema": { "$ref": "#/entities/MatchHistoryEntry" },
       "description": "Cloud-synced minigame match history across Web and PWA App."
     },
+    "/users/{userId}/coinLedger/{txId}": {
+      "schema": { "$ref": "#/entities/CoinLedgerEntry" },
+      "description": "Immutable coin gain/spend ledger across Web and PWA App."
+    },
+    "/users/{userId}/progressionLog/{entryId}": {
+      "schema": { "$ref": "#/entities/ProgressionLogEntry" },
+      "description": "Immutable level, score, stage, and ranking evolution milestones."
+    },
     "/users/{userId}/educationProgress/{trackId}": {
       "schema": { "$ref": "#/entities/EducationTrackProgress" },
       "description": "Cloud-synced progress per educational track for the user."
@@ -553,6 +775,10 @@
     "/users/{userId}/economy/{docId}": {
       "schema": { "$ref": "#/entities/DailyCoinEconomy" },
       "description": "Cloud-synced daily anti-farming coin cap ledger (docId: daily)."
+    },
+    "/accountVaults/{vaultId}": {
+      "schema": { "$ref": "#/entities/AccountEmailVault" },
+      "description": "Cross-UID recovery vault keyed by lowercase email SHA-256 digest."
     },
     "/rankings/{userId}": {
       "schema": { "$ref": "#/entities/RankingEntry" },

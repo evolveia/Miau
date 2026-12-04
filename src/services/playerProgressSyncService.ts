@@ -4,6 +4,7 @@ import {
   createDefaultGameRecords,
 } from '../constants';
 import type {
+  AccountEmailVault,
   GameId,
   GameMatchHistoryItem,
   GameStatsRecord,
@@ -151,6 +152,7 @@ export function recoverGameRecordsFromSources(params: {
   cloudRecords?: Partial<Record<GameId, Partial<GameStatsRecord>>>;
   cachedRecords?: Partial<Record<GameId, Partial<GameStatsRecord>>>;
   demoRecords?: Partial<Record<GameId, Partial<GameStatsRecord>>>;
+  vaultRecords?: Partial<Record<GameId, Partial<GameStatsRecord>>>;
   rankingEntry?: RankingEntry | null;
   matchHistory?: GameMatchHistoryItem[];
 }): {
@@ -166,6 +168,9 @@ export function recoverGameRecordsFromSources(params: {
     let rec = mergeGameStatsRecord(cloudNormalized[id], params.cachedRecords?.[id]);
     if (params.demoRecords?.[id]) {
       rec = mergeGameStatsRecord(rec, params.demoRecords[id]);
+    }
+    if (params.vaultRecords?.[id]) {
+      rec = mergeGameStatsRecord(rec, params.vaultRecords[id]);
     }
     if (params.rankingEntry) {
       const rankScore = Math.max(
@@ -239,6 +244,7 @@ export function reconcileAuthenticatedProfile(params: {
   pendingUnsyncedCoinDelta: number;
   userInteractedDuringSync?: boolean;
   liveProfile?: UserPetProfile | null;
+  emailVault?: AccountEmailVault | null;
 }): {
   profile: UserPetProfile;
   shouldPersistToCloud: boolean;
@@ -257,14 +263,19 @@ export function reconcileAuthenticatedProfile(params: {
     pendingUnsyncedCoinDelta,
     userInteractedDuringSync,
     liveProfile,
+    emailVault,
   } = params;
 
-  const shouldConsiderDemo = !demoAlreadyMigrated && hasMeaningfulGameProgress(demoProfile);
+  const demoHasGames = !demoAlreadyMigrated && hasMeaningfulGameProgress(demoProfile);
+  const demoHasExtraCoins =
+    !demoAlreadyMigrated && demoProfile !== null && (demoProfile.coins || 0) > DEFAULT_COINS;
+  const shouldConsiderDemo = demoHasGames || demoHasExtraCoins;
 
   const { mergedRecords, changedFromCloud } = recoverGameRecordsFromSources({
     cloudRecords: cloudProfile.gameRecords,
     cachedRecords: liveProfile?.gameRecords || cachedProfile?.gameRecords,
     demoRecords: shouldConsiderDemo ? demoProfile?.gameRecords : undefined,
+    vaultRecords: emailVault?.gameRecords,
     rankingEntry: remoteRanking,
     matchHistory: mergedMatchHistory,
   });
@@ -280,6 +291,7 @@ export function reconcileAuthenticatedProfile(params: {
       ...(cloudProfile.ownedItems || []),
       ...(cachedProfile?.ownedItems || []),
       ...(liveProfile?.ownedItems || []),
+      ...(emailVault?.ownedItems || []),
       ...(shouldConsiderDemo ? demoProfile?.ownedItems || [] : []),
     ])
   ).slice(0, 50);
@@ -289,6 +301,7 @@ export function reconcileAuthenticatedProfile(params: {
       ...(cloudProfile.unlockedAchievements || []),
       ...(cachedProfile?.unlockedAchievements || []),
       ...(liveProfile?.unlockedAchievements || []),
+      ...(emailVault?.unlockedAchievements || []),
       ...(shouldConsiderDemo ? demoProfile?.unlockedAchievements || [] : []),
     ])
   ).slice(0, 50);
@@ -302,43 +315,57 @@ export function reconcileAuthenticatedProfile(params: {
   };
   const cacheProg = liveProfile?.progress || cachedProfile?.progress;
   const demoProg = shouldConsiderDemo ? demoProfile?.progress : undefined;
+  const vaultProg = emailVault?.progress;
 
   const mergedProgress = {
-    mealsFed: Math.max(cloudProgress.mealsFed, cacheProg?.mealsFed || 0, demoProg?.mealsFed || 0),
+    mealsFed: Math.max(
+      cloudProgress.mealsFed,
+      cacheProg?.mealsFed || 0,
+      demoProg?.mealsFed || 0,
+      vaultProg?.mealsFed || 0
+    ),
     gamesPlayed: Math.max(
       cloudProgress.gamesPlayed,
       cacheProg?.gamesPlayed || 0,
       demoProg?.gamesPlayed || 0,
+      vaultProg?.gamesPlayed || 0,
       sumPlaysFromRecords
     ),
     cleanCount: Math.max(
       cloudProgress.cleanCount,
       cacheProg?.cleanCount || 0,
-      demoProg?.cleanCount || 0
+      demoProg?.cleanCount || 0,
+      vaultProg?.cleanCount || 0
     ),
     petsCount: Math.max(
       cloudProgress.petsCount,
       cacheProg?.petsCount || 0,
-      demoProg?.petsCount || 0
+      demoProg?.petsCount || 0,
+      vaultProg?.petsCount || 0
     ),
     chatsCount: Math.max(
       cloudProgress.chatsCount,
       cacheProg?.chatsCount || 0,
-      demoProg?.chatsCount || 0
+      demoProg?.chatsCount || 0,
+      vaultProg?.chatsCount || 0
     ),
   };
 
   // Coin preservation:
-  // Always keep existing cloud coins; never overwrite them with 0 or default 150.
+  // Always keep existing cloud/vault coins; never overwrite them with 0 or lower stale values.
   // Recover unsynced offline coin delta, or one-time demo/new-doc migration gains cleanly.
   let finalCoins = Math.max(0, Math.round(cloudProfile.coins || 0));
   if (cloudIsNewDoc) {
     finalCoins = Math.max(
       finalCoins,
       cachedProfile?.coins || 0,
+      emailVault?.coins || 0,
       shouldConsiderDemo ? demoProfile?.coins || 0 : 0
     );
   } else {
+    if (emailVault && emailVault.coins > finalCoins) {
+      finalCoins = emailVault.coins;
+    }
     finalCoins += Math.max(0, Math.round(pendingUnsyncedCoinDelta || 0));
     if (shouldConsiderDemo && demoProfile) {
       const demoExtraCoins = Math.max(0, (demoProfile.coins || 0) - DEFAULT_COINS);
@@ -364,7 +391,15 @@ export function reconcileAuthenticatedProfile(params: {
   // Level & XP monotonic progression
   let finalLevel = Math.max(1, cloudProfile.level || 1);
   let finalXp = Math.max(0, cloudProfile.xp || 0);
-  for (const candidate of [liveProfile, cachedProfile, shouldConsiderDemo ? demoProfile : null]) {
+  const vaultLevelCandidate = emailVault
+    ? ({ level: emailVault.level, xp: emailVault.xp } as Pick<UserPetProfile, 'level' | 'xp'>)
+    : null;
+  for (const candidate of [
+    liveProfile,
+    cachedProfile,
+    vaultLevelCandidate,
+    shouldConsiderDemo ? demoProfile : null,
+  ]) {
     if (!candidate) continue;
     if (candidate.level > finalLevel) {
       finalLevel = candidate.level;
@@ -383,7 +418,7 @@ export function reconcileAuthenticatedProfile(params: {
   const activePetName =
     userInteractedDuringSync && liveProfile?.petName
       ? liveProfile.petName
-      : cloudProfile.petName || 'Miau';
+      : cloudProfile.petName || emailVault?.petName || 'Miau';
 
   const reconciled: UserPetProfile = {
     ...cloudProfile,

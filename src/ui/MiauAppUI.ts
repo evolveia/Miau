@@ -17,25 +17,36 @@ import {
 } from '../constants';
 import {
   formatFirebaseAuthError,
+  getAuthProviderSummary,
+  linkEmailPasswordToCurrentUser,
+  linkGoogleToCurrentUser,
+  loadAccountEmailVaultCloud,
   loadAffectiveMemoryCloud,
+  loadCoinLedgerCloud,
   loadMatchHistoryCloud,
   loadMessages,
   loadOrCreatePetProfileWithMeta,
   loadParentalControlCloud,
+  loadProgressionLogCloud,
   loadRankingRewardsCloud,
   loadTopRankings,
   loadUserRankingEntryCloud,
+  loadWalletSummaryCloud,
   logoutUser,
   registerWithEmail,
   resetPassword,
+  saveAccountEmailVaultCloud,
   saveAffectiveMemoryCloud,
+  saveCoinLedgerEntryCloud,
   saveMatchHistoryItemCloud,
   saveMessage,
   saveParentalControlCloud,
+  saveProgressionLogEntryCloud,
   saveRankingRewardsCloud,
   saveSettings,
   saveShopAction,
   saveStatsProgress,
+  saveWalletSummaryCloud,
   signInWithEmail,
   signInWithGoogle,
   subscribeAuth,
@@ -110,18 +121,24 @@ import {
 } from '../services/onboardingService';
 import { LiveVoiceSession, soundService } from '../services/soundService';
 import type {
+  AccessPlatform,
+  AccountWalletSummary,
   AchievementDef,
   ActiveLearnTrack,
   ActiveModal,
   AffectiveMemoryProfile,
   AppScreen,
+  AuthAccessMethod,
   ChatMessage,
+  CoinLedgerCategory,
+  CoinLedgerEntry,
   EquippedItems,
   GameId,
   GameMatchHistoryItem,
   HouseRoomId,
   MiauMood,
   MiauVisualEffect,
+  ProgressionLogEntry,
   RankingEntry,
   RankingRewardsState,
   RoutineCategory,
@@ -240,7 +257,12 @@ import {
 import {
   bindSpotifyMusicModalEvents,
   renderSpotifyMusicModalHtml,
+  type SpotifyLibraryTab,
 } from './modals/SpotifyMusicModal';
+import {
+  bindTopAudioDropdownEvents,
+  renderTopAudioDropdownHtml,
+} from './components/TopAudioMenu';
 import {
   bindActiveAlarmOverlayEvents,
   bindAgendaAlarmModalEvents,
@@ -249,6 +271,26 @@ import {
   renderAgendaAlarmModalHtml,
   type AgendaFormDraft,
 } from './modals/AgendaAlarmModal';
+import {
+  createCoinLedgerEntry,
+  createProgressionLogEntry,
+  detectAccessPlatform,
+  loadCoinLedgerLocal,
+  loadProgressionLogLocal,
+  loadWalletSummaryLocal,
+  mergeProgressionLogs,
+  normalizeAccountEmailVault,
+  normalizeWalletSummary,
+  reconcileWalletAndLedgers,
+  saveCoinLedgerLocal,
+  saveProgressionLogLocal,
+  saveWalletSummaryLocal,
+} from '../services/walletLedgerService';
+import {
+  bindWalletEvolutionModalEvents,
+  renderWalletEvolutionModalHtml,
+  type WalletEvolutionTab,
+} from './modals/WalletEvolutionModal';
 
 const LOCAL_DEMO_KEY = 'miau_demo_profile_v1';
 const LOCAL_DEMO_MSGS_KEY = 'miau_demo_msgs_v1';
@@ -384,12 +426,28 @@ export class MiauAppUI {
   private musicFormError = '';
   private musicDraftInput = '';
   private musicDraftLabel = '';
+  private musicLibraryTab: SpotifyLibraryTab = 'liked';
+  private musicSearchQuery = '';
+  private topAudioMenuOpen = false;
   private agendaDraft: AgendaFormDraft = createInitialAgendaFormDraft();
   private activeTriggeredAlarm: AgendaAlarmItem | null = null;
   private agendaCheckTimer: number | null = null;
   private rankingRewards: RankingRewardsState =
     createEmptyRankingRewardsState('guest');
   private lastCloudSyncedCoins: number | null = null;
+  private coinLedger: CoinLedgerEntry[] = [];
+  private progressionLog: ProgressionLogEntry[] = [];
+  private walletSummary: AccountWalletSummary = normalizeWalletSummary('guest');
+  private walletTab: WalletEvolutionTab = 'all';
+  private walletSyncing = false;
+  private lastWalletSyncAtMs: number | null = null;
+  private cloudSyncCompletedForUid: string | null = null;
+  private lastForegroundCloudResyncAt = 0;
+  private pendingRegistrationFullName = '';
+  private activeAuthMethod: AuthAccessMethod = 'local';
+  private triggerCloudResyncNow: ((showToast?: boolean) => Promise<void>) | null =
+    null;
+  private lastWalletVaultCloudSyncAt = 0;
 
   constructor(
     container: HTMLElement,
@@ -420,21 +478,60 @@ export class MiauAppUI {
     spotifyMusicService.setDockCallbacks({
       onOpenMusicSettings: () => {
         if (this.screen !== 'game') return;
+        this.topAudioMenuOpen = false;
         const cfg = spotifyMusicService.getConfig();
         this.musicDraftInput = cfg.spotifyInput;
         this.musicDraftLabel = cfg.spotifyLabel;
         this.musicFormError = '';
         this.activeModal = 'music';
+        void spotifyMusicService.fetchAuthStatus();
         this.render();
       },
       onStateChanged: () => {
-        if (
-          this.screen === 'game' &&
-          (this.activeModal === 'music' || this.activeModal === 'menu')
-        ) {
+        if (this.screen !== 'game') return;
+        if (this.topAudioMenuOpen && this.activeModal === 'none') {
+          this.refreshTopAudioDropdownDOM();
+        }
+        if (this.activeModal === 'music') {
+          const activeEl = document.activeElement as HTMLInputElement | null;
+          const activeId = activeEl?.id || '';
+          if (activeId === 'spotify-url-input' || activeId === 'spotify-label-input') {
+            return;
+          }
+          const selStart = activeEl?.selectionStart ?? null;
+          const selEnd = activeEl?.selectionEnd ?? null;
+          this.render();
+          if (activeId === 'spotify-search-input') {
+            const restored = this.root.querySelector(
+              '#spotify-search-input'
+            ) as HTMLInputElement | null;
+            if (restored) {
+              restored.focus();
+              if (selStart !== null && selEnd !== null) {
+                try {
+                  restored.setSelectionRange(selStart, selEnd);
+                } catch {
+                  // Ignore non-selectable input types
+                }
+              }
+            }
+          }
+        } else if (this.activeModal === 'menu') {
           this.render();
         }
       },
+    });
+    document.addEventListener('pointerdown', (e) => {
+      if (!this.topAudioMenuOpen || this.screen !== 'game') return;
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest('#top-audio-menu-wrap')) {
+        this.closeTopAudioMenu();
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.topAudioMenuOpen) {
+        this.closeTopAudioMenu();
+      }
     });
     document.addEventListener('visibilitychange', () => {
       if (this.screen !== 'game') return;
@@ -464,6 +561,14 @@ export class MiauAppUI {
           statsSnap,
           true
         );
+        if (
+          this.firebaseUser &&
+          !this.isDemoSession &&
+          Date.now() - this.lastForegroundCloudResyncAt > 20_000
+        ) {
+          this.lastForegroundCloudResyncAt = Date.now();
+          void this.triggerCloudResyncNow?.(false);
+        }
       }
     });
     window.addEventListener('pagehide', () => {
@@ -478,6 +583,19 @@ export class MiauAppUI {
     this.profileModal = new UserProfileModalController({
       getProfile: () => this.humanProfile,
       getGameProgressSummary: () => this.buildUserGameProgressSummary(),
+      getAuthLinkState: () => {
+        if (!this.firebaseUser || this.isDemoSession) return null;
+        const summary = getAuthProviderSummary(this.firebaseUser);
+        return {
+          isAuthenticated: true,
+          email: summary.email || this.firebaseUser.email || '',
+          hasGoogle: summary.hasGoogle,
+          hasPassword: summary.hasPassword,
+          platformLabel: pwaService.isInstalled
+            ? 'App Instalado (PWA)'
+            : 'Navegador Web',
+        };
+      },
       onSave: async (draft) => {
         const ownerId =
           this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'guest');
@@ -486,6 +604,7 @@ export class MiauAppUI {
           ownerId,
         });
         this.humanProfile = saved;
+        this.persistWalletAndVaultCloudSafe(true);
         this.showToast('Perfil do usuário salvo com sucesso!');
         void this.syncRankingEntry();
       },
@@ -517,6 +636,23 @@ export class MiauAppUI {
         this.activeModal = 'customize';
         this.shopTab = 'hat';
         this.render();
+      },
+      onOpenWallet: () => {
+        this.profileModal.disposeCameraStream();
+        this.activeModal = 'wallet';
+        this.render();
+      },
+      onLinkEmailPassword: async (email, password) => {
+        await linkEmailPasswordToCurrentUser(email, password);
+        this.activeAuthMethod = this.resolveAuthMethod(this.firebaseUser);
+        this.persistWalletAndVaultCloudSafe(true);
+        this.showToast('Login por e-mail e senha vinculado à sua conta!');
+      },
+      onLinkGoogle: async () => {
+        await linkGoogleToCurrentUser();
+        this.activeAuthMethod = this.resolveAuthMethod(this.firebaseUser);
+        this.persistWalletAndVaultCloudSafe(true);
+        this.showToast('Conta Google vinculada com sucesso!');
       },
       onRequestRerender: () => {
         if (this.screen === 'game' && this.activeModal === 'profile') {
@@ -568,7 +704,10 @@ export class MiauAppUI {
             onToggleSoundMute: () => this.toggleSoundMute(),
             onGrantRewards: (coinsDelta, xpDelta) => {
               this.ensureProfileDefaults();
-              this.addRewards(coinsDelta, xpDelta);
+              this.addRewards(coinsDelta, xpDelta, {
+                category: 'education',
+                description: 'Lição concluída no Vamos Aprender',
+              });
               this.updateStatusBarsDOM();
               void this.persistStats();
             },
@@ -821,8 +960,13 @@ export class MiauAppUI {
     const syncAuthenticatedUserFromCloud = async (
       user: User,
       startedFromCache: boolean,
-      syncInteractionBaseline: number
+      syncInteractionBaseline: number,
+      notifyToastOnComplete = false
     ) => {
+      this.walletSyncing = true;
+      if (this.screen === 'game' && this.activeModal === 'wallet') {
+        this.render();
+      }
       try {
         const [
           cloudProfileRes,
@@ -833,6 +977,10 @@ export class MiauAppUI {
           remoteRanking,
           cloudMatchHistory,
           cloudRankingRewards,
+          cloudWalletSummary,
+          cloudCoinLedger,
+          cloudProgressionLog,
+          emailVault,
         ] = await Promise.all([
           loadOrCreatePetProfileWithMeta(user),
           loadMessages(user.uid),
@@ -854,9 +1002,44 @@ export class MiauAppUI {
             console.warn('Falha ao carregar prêmios de ranking da nuvem:', err);
             return null;
           }),
+          loadWalletSummaryCloud(user.uid).catch((err) => {
+            console.warn('Falha ao carregar carteira da nuvem:', err);
+            return null;
+          }),
+          loadCoinLedgerCloud(user.uid).catch((err) => {
+            console.warn('Falha ao carregar extrato de moedas da nuvem:', err);
+            return [] as CoinLedgerEntry[];
+          }),
+          loadProgressionLogCloud(user.uid).catch((err) => {
+            console.warn('Falha ao carregar linha do tempo da nuvem:', err);
+            return [] as ProgressionLogEntry[];
+          }),
+          user.email
+            ? loadAccountEmailVaultCloud(user.email).catch((err) => {
+                console.warn('Falha ao consultar cofre da conta por e-mail:', err);
+                return null;
+              })
+            : Promise.resolve(null),
         ]);
 
         if (this.firebaseUser?.uid !== user.uid || this.isDemoSession) return;
+
+        let effectiveHumanProf = humanProf;
+        if (this.pendingRegistrationFullName) {
+          const pendingName = this.pendingRegistrationFullName;
+          this.pendingRegistrationFullName = '';
+          if (!effectiveHumanProf.fullName) {
+            effectiveHumanProf = await saveUserHumanProfile(user, {
+              ...effectiveHumanProf,
+              ownerId: user.uid,
+              fullName: pendingName,
+            }).catch(() => ({
+              ...effectiveHumanProf,
+              fullName: pendingName,
+            }));
+          }
+        }
+        this.humanProfile = effectiveHumanProf;
 
         const { profile: cloudProfile, isNewDoc: cloudIsNewDoc } = cloudProfileRes;
         const cachedProfile = this.loadCachedAuthProfile(user.uid);
@@ -921,6 +1104,7 @@ export class MiauAppUI {
           demoProfile,
           demoAlreadyMigrated,
           remoteRanking,
+          emailVault,
           mergedMatchHistory,
           pendingUnsyncedCoinDelta: pendingCoinDelta,
           userInteractedDuringSync,
@@ -928,12 +1112,79 @@ export class MiauAppUI {
         });
 
         this.profile = reconciled.profile;
-        this.lastCloudSyncedCoins = cloudProfile.coins;
         if (reconciled.migratedDemo) {
           this.markDemoMigratedForUser(user.uid);
         }
-
         this.ensureProfileDefaults();
+
+        const authMethod = this.resolveAuthMethod(user);
+        this.activeAuthMethod = authMethod;
+        const platform = this.getActivePlatform();
+        const currentEntryForWallet = this.buildCurrentRankingEntry();
+        const poolForWallet = this.buildCombinedRankingPool(
+          remoteRanking ? [remoteRanking] : undefined
+        );
+        const positionsForWallet = computeAllCategoryPositions(
+          poolForWallet,
+          currentEntryForWallet.id
+        );
+
+        const localWallet = loadWalletSummaryLocal(user.uid);
+        const localLedger = loadCoinLedgerLocal(user.uid);
+        const walletRes = reconcileWalletAndLedgers({
+          ownerId: user.uid,
+          localSummary: localWallet,
+          cloudSummary: cloudWalletSummary,
+          localLedger,
+          cloudLedger: cloudCoinLedger,
+          profileCoins: this.profile.coins,
+          profileLevel: this.profile.level,
+          profileXp: this.profile.xp,
+          totalScore: currentEntryForWallet.totalScore,
+          bestStage: currentEntryForWallet.bestStage,
+          overallRank: positionsForWallet.all.rank ?? 0,
+          playerName: this.getPlayerDisplayName(),
+          email: user.email || '',
+          platform,
+          authMethod,
+        });
+
+        this.profile.coins = walletRes.reconciledCoins;
+        this.coinLedger = saveCoinLedgerLocal(user.uid, walletRes.mergedLedger);
+        this.walletSummary = saveWalletSummaryLocal(user.uid, walletRes.summary);
+
+        const localProgression = loadProgressionLogLocal(user.uid);
+        const mergedProgression = mergeProgressionLogs(user.uid, [
+          localProgression,
+          cloudProgressionLog,
+        ]);
+        this.progressionLog = saveProgressionLogLocal(user.uid, mergedProgression);
+
+        // Backfill missing local ledger and progression entries to Firestore
+        if (walletRes.unsyncedLocalEntries.length > 0) {
+          void Promise.all(
+            walletRes.unsyncedLocalEntries
+              .slice(0, 15)
+              .map((entry) =>
+                saveCoinLedgerEntryCloud(user.uid, entry).catch(() => undefined)
+              )
+          );
+        }
+        const cloudProgIds = new Set(cloudProgressionLog.map((p) => p.id));
+        const missingProgression = mergedProgression.filter(
+          (p) => !cloudProgIds.has(p.id)
+        );
+        if (missingProgression.length > 0) {
+          void Promise.all(
+            missingProgression
+              .slice(0, 12)
+              .map((entry) =>
+                saveProgressionLogEntryCloud(user.uid, entry).catch(() => undefined)
+              )
+          );
+        }
+
+        this.lastCloudSyncedCoins = cloudProfile.coins;
         this.saveCachedAuthProfile(user.uid, this.profile);
         soundService.setEnabled(this.profile.soundEnabled);
 
@@ -942,7 +1193,9 @@ export class MiauAppUI {
           mergeRankingRewardsStates(user.uid, localRewards, cloudRankingRewards)
         );
 
-        if (reconciled.shouldPersistToCloud) {
+        const coinsAdjustedByWallet =
+          walletRes.reconciledCoins !== cloudProfile.coins;
+        if (reconciled.shouldPersistToCloud || coinsAdjustedByWallet) {
           try {
             await saveStatsProgress(user.uid, this.profile);
             this.lastCloudSyncedCoins = this.profile.coins;
@@ -954,7 +1207,10 @@ export class MiauAppUI {
           this.clearPendingCoinDelta(user.uid);
         }
 
-        this.humanProfile = humanProf;
+        this.cloudSyncCompletedForUid = user.uid;
+        this.lastWalletSyncAtMs = Date.now();
+        this.persistWalletAndVaultCloudSafe(true);
+
         const localParental = loadParentalControlConfig(user.uid);
         const mergedParental = mergeParentalControlConfigs(
           localParental,
@@ -1029,6 +1285,10 @@ export class MiauAppUI {
             if (urlAct) this.handleNotificationDeepLink(urlAct);
           });
 
+        if (notifyToastOnComplete) {
+          this.showToast('Carteira, moedas e ranking sincronizados com a nuvem!');
+        }
+
         if (startedFromCache && this.screen === 'game') {
           if (this.activeModal === 'none') {
             this.updateStatusBarsDOM();
@@ -1040,6 +1300,7 @@ export class MiauAppUI {
             this.activeModal === 'menu' ||
             this.activeModal === 'profile' ||
             this.activeModal === 'ranking' ||
+            this.activeModal === 'wallet' ||
             this.activeModal === 'learn' ||
             this.activeModal === 'parental' ||
             this.activeModal === 'customize'
@@ -1053,15 +1314,36 @@ export class MiauAppUI {
           this.humanProfile = await loadUserHumanProfile(null, user.uid);
           this.parentalConfig = loadParentalControlConfig(user.uid);
           this.rankingRewards = loadRankingRewardsLocal(user.uid);
+          this.coinLedger = loadCoinLedgerLocal(user.uid);
+          this.progressionLog = loadProgressionLogLocal(user.uid);
+          this.walletSummary =
+            loadWalletSummaryLocal(user.uid) || normalizeWalletSummary(user.uid);
           this.showToast('Conectado! Usando cache local enquanto sincroniza.');
         }
+      } finally {
+        this.walletSyncing = false;
+        if (this.screen === 'game' && this.activeModal === 'wallet') {
+          this.render();
+        }
       }
+    };
+
+    this.triggerCloudResyncNow = async (showToast = false) => {
+      const user = this.firebaseUser;
+      if (!user || this.isDemoSession) return;
+      await syncAuthenticatedUserFromCloud(
+        user,
+        true,
+        this.lastUserInteractionAt,
+        showToast
+      );
     };
 
     subscribeAuth(async (user) => {
       this.firebaseUser = user;
       if (user) {
         this.isDemoSession = false;
+        this.cloudSyncCompletedForUid = null;
         this.alertedLowNeeds.clear();
         this.lastNeedAlertAt = 0;
 
@@ -1071,6 +1353,17 @@ export class MiauAppUI {
           this.profile = cachedProfile;
           this.lastCloudSyncedCoins = cachedProfile.coins;
           this.rankingRewards = loadRankingRewardsLocal(user.uid);
+          this.coinLedger = loadCoinLedgerLocal(user.uid);
+          this.progressionLog = loadProgressionLogLocal(user.uid);
+          this.walletSummary =
+            loadWalletSummaryLocal(user.uid) ||
+            normalizeWalletSummary(user.uid, {
+              ownerId: user.uid,
+              email: user.email || '',
+              currentCoins: cachedProfile.coins,
+              level: cachedProfile.level,
+              xp: cachedProfile.xp,
+            });
           this.ensureProfileDefaults();
           soundService.setEnabled(this.profile.soundEnabled);
           this.humanProfile = await loadUserHumanProfile(null, user.uid);
@@ -1104,6 +1397,7 @@ export class MiauAppUI {
           (this.activeModal === 'menu' ||
             this.activeModal === 'profile' ||
             this.activeModal === 'ranking' ||
+            this.activeModal === 'wallet' ||
             this.activeModal === 'learn' ||
             this.activeModal === 'parental')
         ) {
@@ -1111,10 +1405,15 @@ export class MiauAppUI {
         }
       } else if (!this.isDemoSession) {
         this.profileModal.disposeCameraStream();
+        this.cloudSyncCompletedForUid = null;
         this.humanProfile = createEmptyHumanProfile('guest');
         this.parentalConfig = loadParentalControlConfig('guest');
         this.affectiveMemory = createEmptyAffectiveMemory('guest');
         this.rankingRewards = createEmptyRankingRewardsState('guest');
+        this.coinLedger = [];
+        this.progressionLog = [];
+        this.walletSummary = normalizeWalletSummary('guest');
+        this.lastWalletSyncAtMs = null;
         this.lastCloudSyncedCoins = null;
         this.leaderboard = [];
         this.learnPreviewLevel = null;
@@ -1164,7 +1463,12 @@ export class MiauAppUI {
         );
       }
       this.updateStatusBarsDOM();
-      void this.persistStats();
+      if (
+        !this.firebaseUser ||
+        this.cloudSyncCompletedForUid === this.firebaseUser.uid
+      ) {
+        void this.persistStats();
+      }
       const ownerId =
         this.firebaseUser?.uid || (this.isDemoSession ? 'demo' : 'guest');
       void pushNotificationService
@@ -1539,7 +1843,10 @@ export class MiauAppUI {
     );
     if (!slot) return null;
     routine.completedSlots.push(slot.id);
-    this.addRewards(slot.bonusCoins, slot.bonusXp);
+    this.addRewards(slot.bonusCoins, slot.bonusXp, {
+      category: 'routine',
+      description: `Rotina diária: ${slot.label}`,
+    });
     soundService.playCoin();
     hapticService.coin();
     this.spawnFloatingParticle('⏰');
@@ -1845,7 +2152,10 @@ export class MiauAppUI {
 
     if (evalRes.coinsAwarded > 0) {
       this.ensureProfileDefaults();
-      this.addRewards(evalRes.coinsAwarded, 0);
+      this.addRewards(evalRes.coinsAwarded, 0, {
+        category: 'ranking_prize',
+        description: `Prêmio Pódio Top 3 (${evalRes.newAwards[0]?.categoryLabel || 'Ranking'})`,
+      });
       this.updateStatusBarsDOM();
       void this.persistStats();
     }
@@ -1860,6 +2170,12 @@ export class MiauAppUI {
 
     const latestAward = evalRes.newAwards[0];
     if (latestAward) {
+      this.recordProgressionMilestone({
+        kind: 'ranking_milestone',
+        title: `${latestAward.medal} ${latestAward.rank}º lugar em ${latestAward.categoryLabel}`,
+        detail: `Prêmio de +🪙 ${evalRes.coinsAwarded} moedas para a loja do Miau`,
+        overallRank: latestAward.rank,
+      });
       soundService.playCoin();
       hapticService.achievement();
       this.spawnFloatingParticle(latestAward.medal);
@@ -1942,7 +2258,10 @@ export class MiauAppUI {
     const res = recordDailyMissionEvent(ownerId, event);
     if (res.coinsAwarded > 0 || res.xpAwarded > 0) {
       this.ensureProfileDefaults();
-      this.addRewards(res.coinsAwarded, res.xpAwarded);
+      this.addRewards(res.coinsAwarded, res.xpAwarded, {
+        category: 'mission',
+        description: 'Missão diária concluída',
+      });
       this.evaluateAchievements();
       soundService.playCoin();
       hapticService.achievement();
@@ -1981,6 +2300,200 @@ export class MiauAppUI {
     return this.profile.progress[key] ?? 0;
   }
 
+  private getActivePlatform(): AccessPlatform {
+    return detectAccessPlatform(pwaService.isInstalled);
+  }
+
+  private resolveAuthMethod(user: User | null): AuthAccessMethod {
+    if (!user) return 'local';
+    if (
+      this.activeAuthMethod === 'email_register' ||
+      this.activeAuthMethod === 'email_password' ||
+      this.activeAuthMethod === 'google'
+    ) {
+      return this.activeAuthMethod;
+    }
+    const providers = user.providerData || [];
+    if (providers.some((p) => p.providerId === 'google.com')) return 'google';
+    if (providers.some((p) => p.providerId === 'password')) return 'email_password';
+    return 'local';
+  }
+
+  private recordCoinTransaction(
+    kind: 'earn' | 'spend',
+    category: CoinLedgerCategory,
+    amount: number,
+    description: string,
+    balanceAfter: number
+  ): void {
+    const cleanAmount = Math.max(0, Math.round(amount));
+    if (cleanAmount <= 0) return;
+    const ownerId = this.getCurrentOwnerId();
+    const entry = createCoinLedgerEntry({
+      ownerId,
+      kind,
+      category,
+      amount: cleanAmount,
+      balanceAfter,
+      description,
+      platform: this.getActivePlatform(),
+      authMethod: this.resolveAuthMethod(this.firebaseUser),
+    });
+    this.coinLedger = saveCoinLedgerLocal(ownerId, [entry, ...this.coinLedger]);
+    this.walletSummary = saveWalletSummaryLocal(ownerId, {
+      ...this.walletSummary,
+      ownerId,
+      playerName: this.getPlayerDisplayName(),
+      email: this.firebaseUser?.email || this.walletSummary.email || '',
+      currentCoins: this.profile.coins,
+      totalEarned:
+        this.walletSummary.totalEarned + (kind === 'earn' ? cleanAmount : 0),
+      totalSpent:
+        this.walletSummary.totalSpent + (kind === 'spend' ? cleanAmount : 0),
+      highestCoins: Math.max(this.walletSummary.highestCoins, this.profile.coins),
+      level: this.profile.level,
+      xp: this.profile.xp,
+      lastPlatform: entry.platform,
+      lastAuthMethod: entry.authMethod,
+      updatedAtMs: Date.now(),
+    });
+    if (this.firebaseUser && !this.isDemoSession) {
+      void saveCoinLedgerEntryCloud(this.firebaseUser.uid, entry).catch((err) => {
+        console.warn('Falha ao registrar transação no extrato da nuvem:', err);
+      });
+    }
+  }
+
+  private recordProgressionMilestone(params: {
+    kind: ProgressionLogEntry['kind'];
+    title: string;
+    detail: string;
+    gameId?: GameId;
+    score?: number;
+    stage?: number;
+    overallRank?: number;
+  }): void {
+    const ownerId = this.getCurrentOwnerId();
+    const entry = createProgressionLogEntry({
+      ownerId,
+      kind: params.kind,
+      title: params.title,
+      detail: params.detail,
+      level: this.profile.level,
+      xp: this.profile.xp,
+      gameId: params.gameId,
+      score: params.score,
+      stage: params.stage,
+      overallRank: params.overallRank,
+      platform: this.getActivePlatform(),
+      authMethod: this.resolveAuthMethod(this.firebaseUser),
+    });
+    this.progressionLog = saveProgressionLogLocal(ownerId, [
+      entry,
+      ...this.progressionLog,
+    ]);
+    if (this.firebaseUser && !this.isDemoSession) {
+      void saveProgressionLogEntryCloud(this.firebaseUser.uid, entry).catch(
+        (err) => {
+          console.warn('Falha ao registrar marco de evolução na nuvem:', err);
+        }
+      );
+    }
+  }
+
+  private spendCoins(
+    cost: number,
+    category: CoinLedgerCategory,
+    description: string
+  ): boolean {
+    const cleanCost = Math.max(0, Math.round(cost));
+    if (this.profile.coins < cleanCost) return false;
+    this.profile.coins = Math.max(0, this.profile.coins - cleanCost);
+    if (cleanCost > 0) {
+      this.recordCoinTransaction(
+        'spend',
+        category,
+        cleanCost,
+        description,
+        this.profile.coins
+      );
+    }
+    return true;
+  }
+
+  private persistWalletAndVaultCloudSafe(forceImmediate = false): void {
+    const ownerId = this.getCurrentOwnerId();
+    const currentEntry = this.buildCurrentRankingEntry();
+    const pool = this.buildCombinedRankingPool();
+    const positions = computeAllCategoryPositions(pool, currentEntry.id);
+    const platform = this.getActivePlatform();
+    const authMethod = this.resolveAuthMethod(this.firebaseUser);
+
+    const summary = normalizeWalletSummary(ownerId, {
+      ...this.walletSummary,
+      ownerId,
+      playerName: this.getPlayerDisplayName(),
+      email: this.firebaseUser?.email || this.walletSummary.email || '',
+      currentCoins: this.profile.coins,
+      highestCoins: Math.max(
+        this.walletSummary.highestCoins,
+        this.profile.coins
+      ),
+      level: this.profile.level,
+      xp: this.profile.xp,
+      totalScore: Math.max(
+        this.walletSummary.totalScore,
+        currentEntry.totalScore
+      ),
+      bestStage: Math.max(this.walletSummary.bestStage, currentEntry.bestStage),
+      overallRank: positions.all.rank || this.walletSummary.overallRank,
+      lastPlatform: platform,
+      lastAuthMethod: authMethod,
+      updatedAtMs: Date.now(),
+    });
+    this.walletSummary = saveWalletSummaryLocal(ownerId, summary);
+
+    if (!this.firebaseUser || this.isDemoSession) return;
+    if (this.cloudSyncCompletedForUid !== this.firebaseUser.uid) return;
+
+    const nowMs = Date.now();
+    if (!forceImmediate && nowMs - this.lastWalletVaultCloudSyncAt < 8_000) {
+      return;
+    }
+    this.lastWalletVaultCloudSyncAt = nowMs;
+
+    const uid = this.firebaseUser.uid;
+    void saveWalletSummaryCloud(uid, summary).catch((err) => {
+      console.warn('Falha ao atualizar carteira na nuvem:', err);
+    });
+
+    const userEmail = this.firebaseUser.email;
+    if (userEmail) {
+      const vault = normalizeAccountEmailVault({
+        verifiedEmail: userEmail,
+        primaryOwnerId: uid,
+        playerName: this.getPlayerDisplayName(),
+        petName: this.profile.petName || 'Miau',
+        coins: this.profile.coins,
+        baselineCoins: summary.baselineCoins,
+        totalEarned: summary.totalEarned,
+        totalSpent: summary.totalSpent,
+        level: this.profile.level,
+        xp: this.profile.xp,
+        ownedItems: this.profile.ownedItems,
+        unlockedAchievements: this.profile.unlockedAchievements,
+        progress: this.profile.progress,
+        gameRecords: this.profile.gameRecords,
+        lastPlatform: platform,
+        lastAuthMethod: authMethod,
+        updatedAtMs: nowMs,
+      });
+      void saveAccountEmailVaultCloud(vault).catch((err) => {
+        console.warn('Falha ao atualizar cofre da conta por e-mail:', err);
+      });
+    }
+  }
+
   private evaluateAchievements(): boolean {
     this.ensureProfileDefaults();
     const unlockedNow: AchievementDef[] = [];
@@ -1989,6 +2502,13 @@ export class MiauAppUI {
       if (this.getAchievementProgressValue(ach.progressKey) >= ach.target) {
         this.profile.unlockedAchievements.push(ach.id);
         this.profile.coins += ach.coinReward;
+        this.recordCoinTransaction(
+          'earn',
+          'achievement',
+          ach.coinReward,
+          `Conquista: ${ach.title}`,
+          this.profile.coins
+        );
         unlockedNow.push(ach);
       }
     }
@@ -2009,13 +2529,39 @@ export class MiauAppUI {
     return false;
   }
 
-  private addRewards(coinsDelta: number, xpDelta: number): void {
-    this.profile.coins = Math.max(0, this.profile.coins + coinsDelta);
+  private addRewards(
+    coinsDelta: number,
+    xpDelta: number,
+    rewardMeta?: { category: CoinLedgerCategory; description: string }
+  ): void {
+    const cleanCoins = Math.max(0, Math.round(coinsDelta));
+    if (cleanCoins > 0) {
+      this.profile.coins = Math.min(10000000, this.profile.coins + cleanCoins);
+      this.recordCoinTransaction(
+        'earn',
+        rewardMeta?.category ?? 'care',
+        cleanCoins,
+        rewardMeta?.description ?? 'Recompensa no Miau',
+        this.profile.coins
+      );
+    }
     this.profile.xp += xpDelta;
     while (this.profile.xp >= XP_PER_LEVEL) {
       this.profile.xp -= XP_PER_LEVEL;
       this.profile.level += 1;
-      this.profile.coins += 100;
+      this.profile.coins = Math.min(10000000, this.profile.coins + 100);
+      this.recordCoinTransaction(
+        'earn',
+        'level_up',
+        100,
+        `Subiu para o Nível ${this.profile.level}`,
+        this.profile.coins
+      );
+      this.recordProgressionMilestone({
+        kind: 'level_up',
+        title: `Nível ${this.profile.level} alcançado!`,
+        detail: '+100 moedas bônus de evolução de nível',
+      });
       soundService.playCoin();
       hapticService.levelUp();
       this.showToast(`Parabéns! Você alcançou o Nível ${this.profile.level}! (+100 moedas)`);
@@ -2108,6 +2654,7 @@ export class MiauAppUI {
         await saveStatsProgress(this.firebaseUser.uid, this.profile);
         this.lastCloudSyncedCoins = this.profile.coins;
         this.clearPendingCoinDelta(this.firebaseUser.uid);
+        this.persistWalletAndVaultCloudSafe();
       } catch (e) {
         if (this.lastCloudSyncedCoins !== null) {
           this.setPendingCoinDelta(
@@ -2119,6 +2666,7 @@ export class MiauAppUI {
       }
     } else if (this.isDemoSession) {
       localStorage.setItem(LOCAL_DEMO_KEY, JSON.stringify(this.profile));
+      this.persistWalletAndVaultCloudSafe();
     }
   }
 
@@ -2130,6 +2678,7 @@ export class MiauAppUI {
         await saveShopAction(this.firebaseUser.uid, this.profile);
         this.lastCloudSyncedCoins = this.profile.coins;
         this.clearPendingCoinDelta(this.firebaseUser.uid);
+        this.persistWalletAndVaultCloudSafe(true);
       } catch (e) {
         if (this.lastCloudSyncedCoins !== null) {
           this.setPendingCoinDelta(
@@ -2141,6 +2690,7 @@ export class MiauAppUI {
       }
     } else if (this.isDemoSession) {
       localStorage.setItem(LOCAL_DEMO_KEY, JSON.stringify(this.profile));
+      this.persistWalletAndVaultCloudSafe();
     }
   }
 
@@ -2261,6 +2811,18 @@ export class MiauAppUI {
     }
     this.ensureProfileDefaults();
     this.rankingRewards = loadRankingRewardsLocal('demo');
+    this.coinLedger = loadCoinLedgerLocal('demo');
+    this.progressionLog = loadProgressionLogLocal('demo');
+    this.walletSummary =
+      loadWalletSummaryLocal('demo') ||
+      normalizeWalletSummary('demo', {
+        ownerId: 'demo',
+        currentCoins: this.profile.coins,
+        level: this.profile.level,
+        xp: this.profile.xp,
+        lastPlatform: this.getActivePlatform(),
+        lastAuthMethod: 'local',
+      });
     this.lastCloudSyncedCoins = null;
     this.parentalConfig = loadParentalControlConfig('demo');
     const demoMem = loadAffectiveMemoryLocal('demo');
@@ -2345,7 +2907,10 @@ export class MiauAppUI {
     );
     this.profile.progress.petsCount += 1;
     const petClaim = claimPetCoins(this.profile.ownerId || 'guest', 6);
-    this.addRewards(petClaim.coinsGranted, 5);
+    this.addRewards(petClaim.coinsGranted, 5, {
+      category: 'care',
+      description: 'Carinho no Miau',
+    });
     this.evaluateAchievements();
     this.triggerMiauReaction('jump');
     this.spawnFloatingParticle('💖');
@@ -2384,7 +2949,10 @@ export class MiauAppUI {
       this.profile.stats.happiness + 6
     );
     const meowClaim = claimPetCoins(this.profile.ownerId || 'guest', 4);
-    this.addRewards(meowClaim.coinsGranted, 4);
+    this.addRewards(meowClaim.coinsGranted, 4, {
+      category: 'care',
+      description: 'Conversa e miado com o Miau',
+    });
     this.triggerMiauReaction('jump');
     this.spawnFloatingParticle('🎵');
     this.currentSpeech = { meowPrefix: prefix, text: msg };
@@ -2412,7 +2980,10 @@ export class MiauAppUI {
       this.profile.stats.happiness + 6
     );
     this.profile.progress.mealsFed += 1;
-    this.addRewards(neededFood ? 6 : 0, fish.xpReward);
+    this.addRewards(neededFood ? 6 : 0, fish.xpReward, {
+      category: 'care',
+      description: 'Refeição na cozinha',
+    });
     const claimedRoutine = this.claimRoutineSlot('food');
     this.evaluateAchievements();
     soundService.playCrunch();
@@ -2472,7 +3043,10 @@ export class MiauAppUI {
       this.profile.progress.cleanCount += 1;
       this.recordMissionProgress({ type: 'bath' });
     }
-    this.addRewards(earnedCoins, earnedCoins > 0 ? 10 : neededHygiene ? 4 : 0);
+    this.addRewards(earnedCoins, earnedCoins > 0 ? 10 : neededHygiene ? 4 : 0, {
+      category: 'bath',
+      description: 'Banho do Miau',
+    });
     const claimedRoutine = this.claimRoutineSlot('bath');
     this.evaluateAchievements();
     this.mood = 'happy';
@@ -2522,7 +3096,10 @@ export class MiauAppUI {
       this.profile.stats.happiness + 12
     );
     const ballClaim = claimBallCoins(this.profile.ownerId || 'guest', 8);
-    this.addRewards(ballClaim.coinsGranted, 8);
+    this.addRewards(ballClaim.coinsGranted, 8, {
+      category: 'care',
+      description: source === 'ball' ? 'Brincadeira com bolinha' : 'Brincadeira com novelo',
+    });
     this.evaluateAchievements();
     this.mood = 'playful';
     this.triggerMiauReaction('spin');
@@ -2579,7 +3156,10 @@ export class MiauAppUI {
       ) {
         this.lastSleepRewardAtMs = nowMs;
         sleepBonusCoins = 10;
-        this.addRewards(10, 8);
+        this.addRewards(10, 8, {
+          category: 'care',
+          description: 'Soneca merecida do Miau',
+        });
       }
       const claimedRoutine = this.claimRoutineSlot('sleep');
       this.currentSpeech = claimedRoutine
@@ -2796,18 +3376,127 @@ export class MiauAppUI {
     return this.profile.soundEnabled;
   };
 
+  private closeTopAudioMenu(): void {
+    if (!this.topAudioMenuOpen) return;
+    this.topAudioMenuOpen = false;
+    this.refreshTopAudioDropdownDOM();
+  }
+
+  private renderTopAudioDropdownMarkup(): string {
+    return renderTopAudioDropdownHtml({
+      soundEnabled: this.profile.soundEnabled,
+      config: spotifyMusicService.getConfig(),
+      effective: spotifyMusicService.getEffectivePlayback(),
+      authState: spotifyMusicService.getAuthState(),
+      library: spotifyMusicService.getLibraryState(),
+    });
+  }
+
+  private refreshTopAudioDropdownDOM(): void {
+    const topBtn = this.root.querySelector('#btn-top-sound') as HTMLButtonElement | null;
+    if (topBtn) {
+      topBtn.setAttribute('aria-expanded', String(this.topAudioMenuOpen));
+    }
+    const host = this.root.querySelector('#top-audio-dropdown-host') as HTMLElement | null;
+    if (!host) return;
+    if (!this.topAudioMenuOpen) {
+      host.innerHTML = '';
+      return;
+    }
+    host.innerHTML = this.renderTopAudioDropdownMarkup();
+    this.bindTopAudioDropdown();
+  }
+
+  private bindTopAudioDropdown(): void {
+    const host = this.root.querySelector('#top-audio-dropdown-host');
+    if (!host) return;
+    bindTopAudioDropdownEvents(host, spotifyMusicService.getLibraryState(), {
+      onClose: () => this.closeTopAudioMenu(),
+      onToggleAmbientAudio: () => {
+        const nextEnabled = this.toggleSoundMute();
+        this.showToast(
+          nextEnabled
+            ? 'Áudio ambiente e voz do Miau ativados.'
+            : 'Áudio ambiente bloqueado.'
+        );
+        this.refreshTopAudioDropdownDOM();
+      },
+      onUseSpotifyMode: () => {
+        spotifyMusicService.setSourceMode('spotify');
+        const auth = spotifyMusicService.getAuthState();
+        if (!auth.connected) {
+          this.showToast('Modo Spotify ativado! Conecte sua conta para escolher suas faixas.');
+        } else {
+          this.showToast('Modo Spotify ativado!');
+        }
+        this.refreshTopAudioDropdownDOM();
+      },
+      onUseMiauAmbientMode: () => {
+        spotifyMusicService.setSourceMode('ambient');
+        spotifyMusicService.setPlaying(true);
+        this.showToast('Música ambiente do Miau ativada.');
+        this.refreshTopAudioDropdownDOM();
+      },
+      onConnectSpotify: () => {
+        void spotifyMusicService.connectWithSpotify().then((res) => {
+          if (!res.started && res.error) {
+            this.showToast(res.error);
+          }
+          this.refreshTopAudioDropdownDOM();
+        });
+      },
+      onToggleMusicPlayPause: () => {
+        const nextCfg = spotifyMusicService.togglePlayPause();
+        this.showToast(nextCfg.isPlaying ? 'Música tocando ▶' : 'Música pausada ⏸');
+        this.refreshTopAudioDropdownDOM();
+      },
+      onToggleMusicMute: () => {
+        const nextCfg = spotifyMusicService.toggleMusicMute();
+        this.showToast(nextCfg.isMuted ? 'Música silenciada.' : 'Som da música ativado.');
+        this.refreshTopAudioDropdownDOM();
+      },
+      onPlayTrack: (track) => {
+        void spotifyMusicService.playSpotifyTrack(track);
+        this.showToast(`Tocando "${track.name}"`);
+        this.refreshTopAudioDropdownDOM();
+      },
+      onPlayPlaylist: (playlist) => {
+        void spotifyMusicService.playSpotifyPlaylist(playlist);
+        this.showToast(`Playlist "${playlist.name}" selecionada!`);
+        this.refreshTopAudioDropdownDOM();
+      },
+      onSelectPreset: (presetId) => {
+        const cfg = spotifyMusicService.selectPreset(presetId);
+        this.showToast(`Preset "${cfg.spotifyLabel}" tocando!`);
+        this.refreshTopAudioDropdownDOM();
+      },
+      onOpenFullMusicModal: () => {
+        this.topAudioMenuOpen = false;
+        const cfg = spotifyMusicService.getConfig();
+        this.musicDraftInput = cfg.spotifyInput;
+        this.musicDraftLabel = cfg.spotifyLabel;
+        this.musicFormError = '';
+        this.activeModal = 'music';
+        void spotifyMusicService.fetchAuthStatus();
+        this.render();
+      },
+    });
+  }
+
   private updateMuteButtonsDOM(): void {
     const enabled = this.profile.soundEnabled;
+    const musicActive = spotifyMusicService.getEffectivePlayback().shouldPlay;
     const topBtn = this.root.querySelector('#btn-top-sound') as HTMLButtonElement | null;
     if (topBtn) {
       topBtn.textContent = enabled ? '🔊' : '🔇';
       topBtn.setAttribute('aria-pressed', String(!enabled));
-      topBtn.setAttribute('aria-label', enabled ? 'Silenciar áudio' : 'Ativar áudio');
+      topBtn.setAttribute('aria-expanded', String(this.topAudioMenuOpen));
+      topBtn.setAttribute('aria-label', 'Menu de áudio e Spotify');
       topBtn.className = `w-9 h-9 rounded-full backdrop-blur border flex items-center justify-center text-base shadow-sm hover:scale-105 transition ${
         enabled
           ? 'bg-white/75 border-white/80 text-[#3b1f6e]'
           : 'bg-rose-100/95 border-rose-300 text-rose-700'
-      }`;
+      } ${musicActive ? 'ring-2 ring-emerald-400' : ''}`;
     }
     const chatMuteBtn = this.root.querySelector('#btn-chat-mute') as HTMLButtonElement | null;
     if (chatMuteBtn) {
@@ -2819,6 +3508,9 @@ export class MiauAppUI {
           ? 'bg-white/95 border-purple-200 text-[#4c2a85] hover:bg-purple-50'
           : 'bg-rose-100 border-rose-300 text-rose-800 hover:bg-rose-200'
       }`;
+    }
+    if (this.topAudioMenuOpen) {
+      this.refreshTopAudioDropdownDOM();
     }
   }
 
@@ -2943,7 +3635,10 @@ export class MiauAppUI {
         this.profile.stats.happiness + 7
       );
       this.profile.progress.chatsCount += 1;
-      this.addRewards(5, 8);
+      this.addRewards(5, 8, {
+        category: 'care',
+        description: 'Bate-papo com o Miau',
+      });
       this.evaluateAchievements();
 
       this.isThinking = false;
@@ -3040,9 +3735,11 @@ export class MiauAppUI {
     const ecoClaim = claimMinigameCoins(this.profile.ownerId || 'guest', rawCoins);
     const totalCoinsGained = ecoClaim.coinsGranted;
 
+    const nextStage = Math.max(prevRec.maxStage, res.stageReached || 1);
+    const beatStage = (res.stageReached || 1) > prevRec.maxStage;
     recs[res.gameId] = {
       highScore: Math.max(prevRec.highScore, res.score),
-      maxStage: Math.max(prevRec.maxStage, res.stageReached || 1),
+      maxStage: nextStage,
       bestTimeSec:
         prevRec.bestTimeSec === 0
           ? res.durationSec
@@ -3052,7 +3749,30 @@ export class MiauAppUI {
     };
     this.appendGameMatchHistory(res, totalCoinsGained);
 
-    this.addRewards(totalCoinsGained, res.xpEarned);
+    if (isNewRecord) {
+      this.recordProgressionMilestone({
+        kind: 'score_record',
+        title: `Novo recorde em ${res.gameName}`,
+        detail: `${res.score.toLocaleString('pt-BR')} pts • Fase ${res.stageReached || 1}`,
+        gameId: res.gameId,
+        score: res.score,
+        stage: res.stageReached || 1,
+      });
+    } else if (beatStage) {
+      this.recordProgressionMilestone({
+        kind: 'stage_up',
+        title: `Fase ${nextStage} alcançada em ${res.gameName}`,
+        detail: `Pontuação: ${res.score.toLocaleString('pt-BR')} pts`,
+        gameId: res.gameId,
+        score: res.score,
+        stage: nextStage,
+      });
+    }
+
+    this.addRewards(totalCoinsGained, res.xpEarned, {
+      category: 'minigame',
+      description: `${res.gameName} (${res.score} pts • Fase ${res.stageReached || 1})`,
+    });
     const unlockedNew = this.evaluateAchievements();
     if (res.gameId === 'pacmiau') {
       this.recordMissionProgress({ type: 'pacmiau_score', score: res.score });
@@ -3576,15 +4296,19 @@ export class MiauAppUI {
     });
 
     bindLoginScreenEvents(this.root, this.authMode, {
-      onTogglePassword: (savedEmail, savedPw) => {
+      onTogglePassword: (savedEmail, savedPw, savedName) => {
         this.showPassword = !this.showPassword;
         this.renderLogin();
+        const newName = this.root.querySelector(
+          '#login-fullname'
+        ) as HTMLInputElement | null;
         const newEmail = this.root.querySelector(
           '#login-email'
         ) as HTMLInputElement | null;
         const newPw = this.root.querySelector(
           '#login-password'
         ) as HTMLInputElement | null;
+        if (newName && savedName) newName.value = savedName;
         if (newEmail) newEmail.value = savedEmail;
         if (newPw) newPw.value = savedPw;
       },
@@ -3597,6 +4321,7 @@ export class MiauAppUI {
       onGoogleSignIn: async () => {
         this.authError = '';
         this.authNotice = '';
+        this.activeAuthMethod = 'google';
         try {
           await signInWithGoogle();
         } catch (err) {
@@ -3614,7 +4339,7 @@ export class MiauAppUI {
           this.renderLogin();
         }
       },
-      onSubmitCredentials: async (emailOrUser, password) => {
+      onSubmitCredentials: async (emailOrUser, password, fullName) => {
         this.authError = '';
         this.authNotice = '';
         if (this.authMode === 'forgot') {
@@ -3640,18 +4365,25 @@ export class MiauAppUI {
         if (emailOrUser.includes('@')) {
           try {
             if (this.authMode === 'register') {
-              await registerWithEmail(emailOrUser, password);
+              this.pendingRegistrationFullName = (fullName || '')
+                .trim()
+                .slice(0, 80);
+              this.activeAuthMethod = 'email_register';
+              await registerWithEmail(emailOrUser, password, fullName);
             } else {
+              this.activeAuthMethod = 'email_password';
               await signInWithEmail(emailOrUser, password);
             }
             return;
           } catch (err) {
+            this.pendingRegistrationFullName = '';
             this.authError = formatFirebaseAuthError(err);
             this.renderLogin();
             return;
           }
         } else {
-          this.enterDemoMode(emailOrUser);
+          this.activeAuthMethod = 'local';
+          this.enterDemoMode(fullName || emailOrUser);
         }
       },
       onOpenLegal: (doc) => {
@@ -3712,23 +4444,30 @@ export class MiauAppUI {
             </div>
 
             <div class="flex items-center gap-1.5 shrink-0">
-              <button
-                id="btn-top-sound"
-                type="button"
-                aria-pressed="${!this.profile.soundEnabled}"
-                aria-label="${this.profile.soundEnabled ? 'Silenciar áudio' : 'Ativar áudio'}"
-                class="w-9 h-9 rounded-full backdrop-blur border flex items-center justify-center text-base shadow-sm hover:scale-105 transition ${
-                  this.profile.soundEnabled
-                    ? 'bg-white/75 border-white/80 text-[#3b1f6e]'
-                    : 'bg-rose-100/95 border-rose-300 text-rose-700'
-                }"
-              >${this.profile.soundEnabled ? '🔊' : '🔇'}</button>
+              <div id="top-audio-menu-wrap" class="relative">
+                <button
+                  id="btn-top-sound"
+                  type="button"
+                  aria-haspopup="menu"
+                  aria-expanded="${this.topAudioMenuOpen}"
+                  aria-pressed="${!this.profile.soundEnabled}"
+                  aria-label="Menu de áudio e Spotify"
+                  class="w-9 h-9 rounded-full backdrop-blur border flex items-center justify-center text-base shadow-sm hover:scale-105 transition ${
+                    this.profile.soundEnabled
+                      ? 'bg-white/75 border-white/80 text-[#3b1f6e]'
+                      : 'bg-rose-100/95 border-rose-300 text-rose-700'
+                  } ${spotifyMusicService.getEffectivePlayback().shouldPlay ? 'ring-2 ring-emerald-400' : ''}"
+                >${this.profile.soundEnabled ? '🔊' : '🔇'}</button>
+                <div id="top-audio-dropdown-host">${
+                  this.topAudioMenuOpen ? this.renderTopAudioDropdownMarkup() : ''
+                }</div>
+              </div>
               ${
                 this.screenPrefs.showCoinsBadge
-                  ? `<div class="flex items-center gap-1.5 bg-[#4a3566]/85 text-white rounded-full pl-1.5 pr-3 py-1 shadow-md border border-white/30">
+                  ? `<button id="btn-open-wallet" type="button" title="Ver extrato de moedas e evolução" class="flex items-center gap-1.5 bg-[#4a3566]/85 hover:bg-[#5c3691] active:scale-95 text-white rounded-full pl-1.5 pr-3 py-1 shadow-md border border-white/30 transition cursor-pointer">
                        <span class="w-6 h-6 rounded-full bg-gradient-to-br from-yellow-300 to-amber-500 border border-yellow-100 flex items-center justify-center text-xs font-extrabold text-amber-900 shadow-inner">$</span>
                        <span id="miau-coins" class="text-sm font-extrabold">${this.profile.coins.toLocaleString('pt-BR')}</span>
-                     </div>`
+                     </button>`
                   : ''
               }
             </div>
@@ -4165,11 +4904,15 @@ export class MiauAppUI {
       body = renderSpotifyMusicModalHtml({
         config: musicCfg,
         effective: spotifyMusicService.getEffectivePlayback(),
+        authState: spotifyMusicService.getAuthState(),
+        library: spotifyMusicService.getLibraryState(),
+        libraryTab: this.musicLibraryTab,
         sfxVolume: soundService.getSfxVolume(),
         soundEnabled: this.profile.soundEnabled,
         formError: this.musicFormError,
         draftSpotifyInput: this.musicDraftInput,
         draftLabel: this.musicDraftLabel,
+        draftSearchQuery: this.musicSearchQuery,
       });
     } else if (this.activeModal === 'agenda') {
       const snap = agendaAlarmService.getSnapshot();
@@ -4183,6 +4926,49 @@ export class MiauAppUI {
         notificationPermission: notifPerm,
         soundEnabled: this.profile.soundEnabled,
         petName: this.profile.petName,
+      });
+    } else if (this.activeModal === 'wallet') {
+      const ownerId = this.getCurrentOwnerId();
+      const currentEntry = this.buildCurrentRankingEntry();
+      const pool = this.buildCombinedRankingPool();
+      const positions = computeAllCategoryPositions(pool, currentEntry.id);
+      const refreshedSummary = normalizeWalletSummary(ownerId, {
+        ...this.walletSummary,
+        ownerId,
+        playerName: this.getPlayerDisplayName(),
+        email: this.firebaseUser?.email || this.walletSummary.email || '',
+        currentCoins: this.profile.coins,
+        highestCoins: Math.max(
+          this.walletSummary.highestCoins,
+          this.profile.coins
+        ),
+        level: this.profile.level,
+        xp: this.profile.xp,
+        totalScore: Math.max(
+          this.walletSummary.totalScore,
+          currentEntry.totalScore
+        ),
+        bestStage: Math.max(
+          this.walletSummary.bestStage,
+          currentEntry.bestStage
+        ),
+        overallRank: positions.all.rank || this.walletSummary.overallRank,
+        lastPlatform: this.getActivePlatform(),
+        lastAuthMethod: this.resolveAuthMethod(this.firebaseUser),
+      });
+      this.walletSummary = refreshedSummary;
+      body = renderWalletEvolutionModalHtml({
+        petName: this.profile.petName || 'Miau',
+        summary: refreshedSummary,
+        leaderboardRank: positions.all.rank,
+        totalPlayers: positions.all.totalPlayers,
+        ledger: this.coinLedger,
+        progressionLog: this.progressionLog,
+        gameRecords: this.profile.gameRecords!,
+        activeTab: this.walletTab,
+        isSyncing: this.walletSyncing,
+        lastSyncAtMs: this.lastWalletSyncAtMs,
+        isAuthenticated: Boolean(this.firebaseUser && !this.isDemoSession),
       });
     } else if (this.activeModal === 'support') {
       body = renderSupportModalHtml(
@@ -4393,7 +5179,8 @@ export class MiauAppUI {
       }
       this.addRewards(
         earnedCoins,
-        earnedCoins > 0 ? 12 : neededHygieneIncrease ? 4 : 0
+        earnedCoins > 0 ? 12 : neededHygieneIncrease ? 4 : 0,
+        { category: 'bath', description: 'Banho com chuveirinho' }
       );
       const claimedRoutine = this.claimRoutineSlot('bath');
       this.evaluateAchievements();
@@ -4468,7 +5255,10 @@ export class MiauAppUI {
       this.profile.stats.fun = Math.min(100, this.profile.stats.fun + 14);
       this.profile.stats.happiness = Math.min(100, this.profile.stats.happiness + 10);
       const claim = claimBallCoins(this.profile.ownerId || 'guest', 6);
-      this.addRewards(claim.coinsGranted, 6);
+      this.addRewards(claim.coinsGranted, 6, {
+        category: 'care',
+        description: 'Brincadeira no arranhador',
+      });
       this.evaluateAchievements();
       this.mood = 'playful';
       this.currentSpeech = {
@@ -4555,7 +5345,10 @@ export class MiauAppUI {
             this.profile.progress.cleanCount += 1;
             this.recordMissionProgress({ type: 'bath' });
           }
-          this.addRewards(earnedCoins, earnedCoins > 0 ? 10 : 0);
+          this.addRewards(earnedCoins, earnedCoins > 0 ? 10 : 0, {
+            category: 'bath',
+            description: 'Banho de espuma do Miau',
+          });
           const claimedRoutine = this.claimRoutineSlot('bath');
           this.evaluateAchievements();
           if (earnedCoins > 0 || claimedRoutine) {
@@ -4597,7 +5390,18 @@ export class MiauAppUI {
 
     this.root
       .querySelector('#btn-top-sound')
-      ?.addEventListener('click', () => void this.toggleSoundMute());
+      ?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        hapticService.tap();
+        this.topAudioMenuOpen = !this.topAudioMenuOpen;
+        if (this.topAudioMenuOpen && !spotifyMusicService.getAuthState().checked) {
+          void spotifyMusicService.fetchAuthStatus();
+        }
+        this.refreshTopAudioDropdownDOM();
+      });
+    if (this.topAudioMenuOpen) {
+      this.bindTopAudioDropdown();
+    }
 
     // Speaker button & speech bubble tap
     this.root.querySelector('#btn-speaker')?.addEventListener('click', (e) => {
@@ -4689,9 +5493,16 @@ export class MiauAppUI {
       });
     });
 
-    // Top menu & achievements
+    // Top menu & wallet & achievements
     this.root.querySelector('#btn-menu')?.addEventListener('click', () => {
+      this.topAudioMenuOpen = false;
       this.activeModal = 'menu';
+      this.render();
+    });
+
+    this.root.querySelector('#btn-open-wallet')?.addEventListener('click', () => {
+      this.topAudioMenuOpen = false;
+      this.activeModal = 'wallet';
       this.render();
     });
 
@@ -4752,7 +5563,11 @@ export class MiauAppUI {
         }
         this.ensureProfileDefaults();
         const neededFood = this.profile.stats.hunger < 85;
-        this.profile.coins -= food.cost;
+        if (!this.spendCoins(food.cost, 'food', `Alimentação: ${food.name}`)) {
+          hapticService.warning();
+          this.showToast('Moedas insuficientes! Brinque nos Minijogos para ganhar.');
+          return;
+        }
         this.profile.stats.hunger = Math.min(
           100,
           this.profile.stats.hunger + food.hungerBoost
@@ -4768,7 +5583,10 @@ export class MiauAppUI {
           this.profile.stats.happiness + happyGain
         );
         this.profile.progress.mealsFed += 1;
-        this.addRewards(neededFood ? 6 : 0, food.xpReward);
+        this.addRewards(neededFood ? 6 : 0, food.xpReward, {
+          category: 'care',
+          description: `Carinho ao alimentar (${food.name})`,
+        });
         const claimedRoutine = this.claimRoutineSlot('food');
         this.evaluateAchievements();
         soundService.playCrunch();
@@ -4832,7 +5650,10 @@ export class MiauAppUI {
         this.profile.progress.cleanCount += 1;
         this.recordMissionProgress({ type: 'bath' });
       }
-      this.addRewards(earnedCoins, earnedCoins > 0 ? 12 : neededHygiene ? 4 : 0);
+      this.addRewards(earnedCoins, earnedCoins > 0 ? 12 : neededHygiene ? 4 : 0, {
+        category: 'bath',
+        description: 'Banho completo do Miau',
+      });
       const claimedRoutine = this.claimRoutineSlot('bath');
       this.evaluateAchievements();
       this.currentSpeech = claimedRoutine
@@ -5117,7 +5938,19 @@ export class MiauAppUI {
           this.toggleSleep();
         }
         this.ensureProfileDefaults();
-        this.profile.coins -= food.price;
+        if (
+          !this.spendCoins(
+            food.price,
+            'consumable',
+            `Lanchinho especial: ${food.name}`
+          )
+        ) {
+          hapticService.warning();
+          this.showToast(
+            'Moedas insuficientes! Brinque nos Minijogos ou estude para ganhar.'
+          );
+          return;
+        }
         this.profile.stats.hunger = Math.min(
           100,
           this.profile.stats.hunger + food.hungerBoost
@@ -5178,12 +6011,17 @@ export class MiauAppUI {
 
         const owned = this.profile.ownedItems.includes(item.id);
         if (!owned) {
-          if (this.profile.coins < item.price) {
+          if (
+            !this.spendCoins(
+              item.price,
+              'shop_item',
+              `Compra na loja: ${item.name}`
+            )
+          ) {
             hapticService.warning();
             this.showToast('Moedas insuficientes! Jogue minijogos para ganhar.');
             return;
           }
-          this.profile.coins -= item.price;
           this.profile.ownedItems.push(item.id);
           soundService.playCoin();
           hapticService.coin();
@@ -5441,8 +6279,46 @@ export class MiauAppUI {
       this.render();
     };
 
+    this.root
+      .querySelector('#btn-menu-wallet')
+      ?.addEventListener('click', () => {
+        this.activeModal = 'wallet';
+        this.render();
+      });
+
     if (this.activeModal === 'profile') {
       this.profileModal.bind(this.root);
+    }
+
+    if (this.activeModal === 'wallet') {
+      bindWalletEvolutionModalEvents(this.root, {
+        onBack: () => {
+          this.activeModal = 'menu';
+          this.render();
+        },
+        onSelectTab: (tab) => {
+          this.walletTab = tab;
+          this.render();
+        },
+        onSyncNow: async () => {
+          if (!this.firebaseUser || this.isDemoSession) {
+            this.persistWalletAndVaultCloudSafe(true);
+            this.lastWalletSyncAtMs = Date.now();
+            this.showToast('Carteira salva localmente!');
+            this.render();
+            return;
+          }
+          await this.triggerCloudResyncNow?.(true);
+        },
+        onOpenShop: () => {
+          this.activeModal = 'customize';
+          this.shopTab = 'hat';
+          this.render();
+        },
+        onOpenRanking: () => {
+          void this.openRankingModal();
+        },
+      });
     }
 
     if (this.activeModal === 'progress_report' && this.educationBundle) {
@@ -5539,7 +6415,10 @@ export class MiauAppUI {
           const res = edu.markSmartReviewCompleted(ownerId, score, total);
           this.parentalConfig = recordCompletedLesson(ownerId);
           this.ensureProfileDefaults();
-          this.addRewards(res.coinsReward, res.xpReward);
+          this.addRewards(res.coinsReward, res.xpReward, {
+            category: 'education',
+            description: 'Revisão Inteligente concluída',
+          });
           if (srState.session.questions.some((q) => isMathEducationTrack(q.trackId))) {
             this.recordMissionProgress({
               type: 'math_lesson',
@@ -5646,6 +6525,7 @@ export class MiauAppUI {
         this.musicDraftLabel = cfg.spotifyLabel;
         this.musicFormError = '';
         this.activeModal = 'music';
+        void spotifyMusicService.fetchAuthStatus();
         this.render();
       });
 
@@ -5658,89 +6538,148 @@ export class MiauAppUI {
       });
 
     if (this.activeModal === 'music') {
-      bindSpotifyMusicModalEvents(this.root, {
-        onBackToMenu: () => {
-          this.activeModal = 'menu';
-          this.render();
-        },
-        onTogglePlayPause: () => {
-          spotifyMusicService.togglePlayPause();
-          this.render();
-        },
-        onToggleMusicMute: () => {
-          spotifyMusicService.toggleMusicMute();
-          this.render();
-        },
-        onSetSourceMode: (mode) => {
-          spotifyMusicService.setSourceMode(mode);
-          this.musicFormError = '';
-          this.render();
-        },
-        onSelectPreset: (presetId) => {
-          const cfg = spotifyMusicService.selectPreset(presetId);
-          this.musicDraftInput = cfg.spotifyInput;
-          this.musicDraftLabel = cfg.spotifyLabel;
-          this.musicFormError = '';
-          this.showToast(`Preset "${cfg.spotifyLabel}" selecionado!`);
-          this.render();
-        },
-        onSubmitSpotifyUrl: (urlOrUri, customLabel) => {
-          this.musicDraftInput = urlOrUri;
-          this.musicDraftLabel = customLabel;
-          const res = spotifyMusicService.setCustomSpotifyResource(
-            urlOrUri,
-            customLabel
-          );
-          if (!res.ok) {
-            this.musicFormError = res.error || 'Link do Spotify inválido.';
+      const musicLibrary = spotifyMusicService.getLibraryState();
+      bindSpotifyMusicModalEvents(
+        this.root,
+        {
+          onBackToMenu: () => {
+            this.activeModal = 'menu';
             this.render();
-            return;
-          }
-          this.musicFormError = '';
-          this.musicDraftInput = res.config.spotifyInput;
-          this.musicDraftLabel = res.config.spotifyLabel;
-          this.showToast('Spotify conectado! Mini-player disponível na tela.');
-          this.render();
+          },
+          onTogglePlayPause: () => {
+            spotifyMusicService.togglePlayPause();
+            this.render();
+          },
+          onToggleMusicMute: () => {
+            spotifyMusicService.toggleMusicMute();
+            this.render();
+          },
+          onSetSourceMode: (mode) => {
+            spotifyMusicService.setSourceMode(mode);
+            this.musicFormError = '';
+            this.render();
+          },
+          onSelectPreset: (presetId) => {
+            const cfg = spotifyMusicService.selectPreset(presetId);
+            this.musicDraftInput = cfg.spotifyInput;
+            this.musicDraftLabel = cfg.spotifyLabel;
+            this.musicFormError = '';
+            this.showToast(`Preset "${cfg.spotifyLabel}" selecionado!`);
+            this.render();
+          },
+          onSubmitSpotifyUrl: (urlOrUri, customLabel) => {
+            this.musicDraftInput = urlOrUri;
+            this.musicDraftLabel = customLabel;
+            const res = spotifyMusicService.setCustomSpotifyResource(
+              urlOrUri,
+              customLabel
+            );
+            if (!res.ok) {
+              this.musicFormError = res.error || 'Link do Spotify inválido.';
+              this.render();
+              return;
+            }
+            this.musicFormError = '';
+            this.musicDraftInput = res.config.spotifyInput;
+            this.musicDraftLabel = res.config.spotifyLabel;
+            this.showToast('Link do Spotify aplicado! Mini-player disponível.');
+            this.render();
+          },
+          onSetAmbientMood: (mood) => {
+            spotifyMusicService.setAmbientMood(mood);
+            this.render();
+          },
+          onToggleContextRule: (target) => {
+            const cfg = spotifyMusicService.getConfig();
+            const current =
+              target === 'games' ? cfg.playInGames : cfg.playInLearn;
+            spotifyMusicService.setContextRule(target, !current);
+            this.render();
+          },
+          onChangeMusicVolume: (volume) => {
+            spotifyMusicService.setMusicVolume(volume);
+          },
+          onChangeSfxVolume: (volume) => {
+            soundService.setSfxVolume(volume);
+          },
+          onTestMiauSfx: () => {
+            if (!this.profile.soundEnabled || !soundService.enabled) {
+              this.showToast('Voz e efeitos do Miau estão no mudo.');
+              return;
+            }
+            soundService.unlockAudio();
+            soundService.playMeow(1.05);
+          },
+          onToggleMiniPlayerVisible: () => {
+            const cfg = spotifyMusicService.getConfig();
+            spotifyMusicService.setMiniPlayerVisible(!cfg.miniPlayerVisible);
+            this.render();
+          },
+          onToggleMiniPlayerExpanded: () => {
+            const cfg = spotifyMusicService.getConfig();
+            spotifyMusicService.setMiniPlayerExpanded(!cfg.miniPlayerExpanded);
+            this.render();
+          },
+          onToggleGlobalMiauSound: () => {
+            this.toggleSoundMute();
+            this.render();
+          },
+          onConnectSpotify: () => {
+            void spotifyMusicService.connectWithSpotify().then((res) => {
+              if (!res.started && res.error) {
+                this.showToast(res.error);
+              }
+              this.render();
+            });
+          },
+          onDisconnectSpotify: () => {
+            void spotifyMusicService.disconnectSpotify().then(() => {
+              this.showToast('Conta Spotify desconectada.');
+              this.render();
+            });
+          },
+          onRefreshLibrary: () => {
+            void spotifyMusicService.loadLibrary();
+          },
+          onSelectLibraryTab: (tab) => {
+            this.musicLibraryTab = tab;
+            this.render();
+          },
+          onOpenSpotifyPlaylist: (playlistId) => {
+            this.musicLibraryTab = 'playlists';
+            void spotifyMusicService.loadPlaylistTracks(playlistId);
+          },
+          onBackToPlaylistsList: () => {
+            spotifyMusicService.clearActivePlaylist();
+            this.render();
+          },
+          onPlaySpotifyTrack: (track) => {
+            void spotifyMusicService.playSpotifyTrack(track);
+            this.musicDraftInput = track.externalUrl || track.uri;
+            this.musicDraftLabel = track.name;
+            this.showToast(`Tocando "${track.name}"!`);
+          },
+          onPlaySpotifyPlaylist: (playlist) => {
+            void spotifyMusicService.playSpotifyPlaylist(playlist);
+            this.musicDraftInput = playlist.externalUrl || playlist.uri;
+            this.musicDraftLabel = playlist.name;
+            this.showToast(`Tocando playlist "${playlist.name}"!`);
+          },
+          onSearchSpotify: (query) => {
+            this.musicSearchQuery = query;
+            this.musicLibraryTab = 'search';
+            void spotifyMusicService.searchCatalog(query);
+          },
+          onDraftUrlChange: (url, label) => {
+            this.musicDraftInput = url;
+            this.musicDraftLabel = label;
+          },
+          onDraftSearchChange: (query) => {
+            this.musicSearchQuery = query;
+          },
         },
-        onSetAmbientMood: (mood) => {
-          spotifyMusicService.setAmbientMood(mood);
-          this.render();
-        },
-        onToggleContextRule: (target) => {
-          const cfg = spotifyMusicService.getConfig();
-          const current = target === 'games' ? cfg.playInGames : cfg.playInLearn;
-          spotifyMusicService.setContextRule(target, !current);
-          this.render();
-        },
-        onChangeMusicVolume: (volume) => {
-          spotifyMusicService.setMusicVolume(volume);
-        },
-        onChangeSfxVolume: (volume) => {
-          soundService.setSfxVolume(volume);
-        },
-        onTestMiauSfx: () => {
-          if (!this.profile.soundEnabled || !soundService.enabled) {
-            this.showToast('Voz e efeitos do Miau estão no mudo.');
-            return;
-          }
-          soundService.unlockAudio();
-          soundService.playMeow(1.05);
-        },
-        onToggleMiniPlayerVisible: () => {
-          const cfg = spotifyMusicService.getConfig();
-          spotifyMusicService.setMiniPlayerVisible(!cfg.miniPlayerVisible);
-          this.render();
-        },
-        onToggleMiniPlayerExpanded: () => {
-          const cfg = spotifyMusicService.getConfig();
-          spotifyMusicService.setMiniPlayerExpanded(!cfg.miniPlayerExpanded);
-          this.render();
-        },
-        onToggleGlobalMiauSound: () => {
-          this.toggleSoundMute();
-          this.render();
-        },
-      });
+        musicLibrary
+      );
     }
 
     if (this.activeModal === 'agenda') {
@@ -6362,6 +7301,11 @@ export class MiauAppUI {
       this.parentalConfig = loadParentalControlConfig('guest');
       this.affectiveMemory = createEmptyAffectiveMemory('guest');
       this.rankingRewards = createEmptyRankingRewardsState('guest');
+      this.coinLedger = [];
+      this.progressionLog = [];
+      this.walletSummary = normalizeWalletSummary('guest');
+      this.lastWalletSyncAtMs = null;
+      this.cloudSyncCompletedForUid = null;
       this.lastCloudSyncedCoins = null;
       this.leaderboard = [];
       this.parentalDashboardState = createInitialParentalDashboardState();
